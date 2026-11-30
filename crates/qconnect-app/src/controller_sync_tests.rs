@@ -1978,3 +1978,62 @@ async fn an_identical_push_leaves_the_running_fill_in_alone() {
     );
     harness.assert_invariants();
 }
+
+/// Clearing the queue from the phone leaves the box with nothing to play and
+/// nothing to push back (issue #20).
+///
+/// The cloud empties its queue and stops the renderer. The player used to keep
+/// the paused track as a one-track queue, and that is a queue the cloud does
+/// not hold: two seconds later the daemon's publisher, which pushes the
+/// player's queue whenever it differs from the cloud's, sent it back as a
+/// fresh `QUEUE_LOAD_TRACKS`, and the cloud answered by playing it from 0:00.
+/// The publisher is daemon-side and out of reach here; the queue it compares
+/// is not.
+///
+/// The stop itself carries no position, and used to be followed by a seek to
+/// the cached one on a stopped engine; and its answer named the cleared track
+/// and its successor, which the cloud rejected as "not found in queue".
+#[tokio::test]
+async fn clearing_the_queue_while_paused_leaves_nothing_to_push_back() {
+    let harness = ControllerHarness::new().await;
+    harness.become_active_renderer().await;
+    harness.controller().push_queue_and_play(&TRACKS, 0).await;
+    harness.advance_playback(9_000);
+    harness.report_tick().await;
+    harness.let_the_load_windows_expire();
+    harness.controller().tap_pause().await;
+
+    harness.controller().tap_clear_queue().await;
+
+    assert!(harness.queue_snapshot().await.queue_items.is_empty());
+    harness.assert_player_queue_matches_the_cloud();
+
+    let timeline = harness.timeline();
+    let step = timeline.last().expect("the clear was recorded");
+    assert!(
+        step.engine_calls.contains(&EngineCall::Stop),
+        "the cloud's stop must stop the player; timeline:\n{}",
+        harness.rendered_timeline()
+    );
+    assert!(
+        !step
+            .engine_calls
+            .iter()
+            .any(|call| matches!(call, EngineCall::Seek { .. })),
+        "nothing to seek once stopped; timeline:\n{}",
+        harness.rendered_timeline()
+    );
+    let (_, answer) = step
+        .reports
+        .iter()
+        .rev()
+        .find(|(message_type, _)| message_type == "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED")
+        .expect("the stop is answered");
+    assert_eq!(answer["playing_state"], 1);
+    assert!(
+        answer["current_queue_item_id"].is_null() && answer["next_queue_item_id"].is_null(),
+        "the answer names items of a queue that no longer exists: {answer}"
+    );
+    assert_eq!(harness.view().transport, Transport::Stopped);
+    harness.assert_invariants();
+}

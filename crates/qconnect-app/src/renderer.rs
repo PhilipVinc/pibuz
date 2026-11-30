@@ -476,6 +476,12 @@ pub async fn apply_renderer_command(
                 just_loaded && (*current_position_ms).map(|ms| ms <= 1_000).unwrap_or(true)
             };
 
+            // This frame stopped the player. A stop leaves no audio to seek
+            // in, so a position riding along with it — or, in the state-only
+            // shape, filled in from the cache — has nothing to apply to: the
+            // seek only ever failed in the audio thread ("cannot seek - no
+            // audio data available"). The next load names its own position.
+            let mut stopped = false;
             if let Some(value) = resolved_playing_state {
                 match value {
                     PLAYING_STATE_PLAYING => {
@@ -559,6 +565,7 @@ pub async fn apply_renderer_command(
                             );
                         } else {
                             engine.stop()?;
+                            stopped = true;
                         }
                     }
                     PLAYING_STATE_UNKNOWN => {}
@@ -568,7 +575,7 @@ pub async fn apply_renderer_command(
                 }
             }
 
-            if let Some(position_ms) = frame_position_ms {
+            if let Some(position_ms) = frame_position_ms.filter(|_| !stopped) {
                 let playback_state = engine.get_playback_state();
                 let current_pos_secs = playback_state.position;
                 let target_secs = position_ms / 1000;
@@ -874,8 +881,14 @@ pub async fn materialize_remote_queue(
         renderer_max_audio_quality,
         should_skip,
         fill_generation,
+        emptied_a_remote_queue,
     ) = {
         let mut state = sync_state.lock().await;
+        let emptied_a_remote_queue = queue_state.queue_items.is_empty()
+            && state
+                .last_applied_queue_state
+                .as_ref()
+                .is_some_and(|applied| !applied.queue_items.is_empty());
         if !queue_state_needs_materialization(state.last_applied_queue_state.as_ref(), queue_state)
         {
             (
@@ -887,6 +900,7 @@ pub async fn materialize_remote_queue(
                 state.last_renderer_max_audio_quality,
                 true,
                 state.queue_fill_generation,
+                emptied_a_remote_queue,
             )
         } else {
             state.last_applied_queue_state = Some(queue_state.clone());
@@ -911,6 +925,7 @@ pub async fn materialize_remote_queue(
                 state.last_renderer_max_audio_quality,
                 false,
                 state.queue_fill_generation,
+                emptied_a_remote_queue,
             )
         }
     };
@@ -937,8 +952,18 @@ pub async fn materialize_remote_queue(
     );
 
     if queue_state.queue_items.is_empty() {
-        // Preserve legacy behavior: keep current track on qconnect sync clears.
-        engine.clear_queue(true).await;
+        // The cloud emptying a queue it gave us is a clear from a controller,
+        // and the player follows it all the way (issue #20). Keeping the
+        // current track left a one-track queue the cloud does not hold, and
+        // the daemon's publisher — which pushes the player's queue whenever it
+        // differs from the cloud's — sent it back two seconds later as a new
+        // queue, which the cloud then started playing from 0:00. The stop
+        // that comes with the clear is the cloud's to send, and it does.
+        //
+        // An empty queue we never had anything from (joining a session with
+        // nothing queued) is not a clear of anything: the player keeps what it
+        // is playing, as it always has.
+        engine.clear_queue(!emptied_a_remote_queue).await;
         engine.set_shuffle(false).await;
         let mut state = sync_state.lock().await;
         state.last_materialized_start_index = None;
@@ -2539,6 +2564,24 @@ mod tests {
             "no cursor align on state-only update"
         );
         assert_eq!(calls.pauses, 1, "pause still applied");
+    }
+
+    /// Issue #20: an empty queue clears the player only when it empties one
+    /// the cloud gave us. Joining a session with nothing queued is not a clear,
+    /// and keeps what the box is playing.
+    #[tokio::test]
+    async fn only_emptying_a_remote_queue_drops_the_current_track() {
+        let engine = MockEngine::new();
+        let sync = sync();
+        let empty = queue_state(QueueVersion::new(1, 0), Vec::new(), false, None);
+        materialize_remote_queue(&engine, &sync, &empty).await;
+        assert_eq!(engine.calls().clear_queues, vec![true]);
+
+        let pushed = queue_state(QueueVersion::new(2, 0), vec![qi(10, 0)], false, None);
+        materialize_remote_queue(&engine, &sync, &pushed).await;
+        let cleared = queue_state(QueueVersion::new(3, 0), Vec::new(), false, None);
+        materialize_remote_queue(&engine, &sync, &cleared).await;
+        assert_eq!(engine.calls().clear_queues, vec![true, false]);
     }
 
     /// #5 — shuffle deferral: the first event (shuffle_mode=true, order=None)
