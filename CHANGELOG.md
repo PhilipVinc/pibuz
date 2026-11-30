@@ -47,6 +47,12 @@ tags on `main`.
   first two seconds. A device that is really dead from the start is caught up
   to that much later; one that dies mid-track is caught exactly as before.
   `audio.alsa_buffer_ms = 500`, the workaround, is no longer needed.
+- **Clearing the queue in the Qobuz app no longer restarts the last track.**
+  The player kept the paused track as a one-track queue the cloud did not
+  hold, pushed it back two seconds later, and the cloud started it again
+  from 0:00 (issue #20). The player now follows the clear all the way; the
+  stop that comes with it no longer tries to seek, and its answer no longer
+  names tracks the cleared queue does not hold.
 - **A pause of more than two seconds no longer skips the next track.** Such a
   pause releases the audio device, and the next track, already fetched and
   queued for a gapless hand-off, went with it while the player still counted
