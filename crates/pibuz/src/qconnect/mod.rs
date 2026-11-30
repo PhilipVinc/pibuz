@@ -659,6 +659,24 @@ pub(crate) struct QconnectHandle {
 pub(crate) struct QconnectControl(Arc<DaemonQconnectService>);
 
 impl QconnectControl {
+    /// The context the session's queue holds `track_id` under — the
+    /// `track_context_uuid` a play report files the play against. `None` with
+    /// no session, or when the queue does not hold the track.
+    pub(crate) async fn track_context_uuid(&self, track_id: u64) -> Option<String> {
+        let app = {
+            let guard = self.0.inner.lock().await;
+            Arc::clone(&guard.runtime.as_ref()?.app)
+        };
+        let queue = app.queue_state_snapshot().await;
+        queue
+            .queue_items
+            .iter()
+            .chain(queue.autoplay_items.iter())
+            .find(|item| item.track_id == track_id)
+            .map(|item| item.track_context_uuid.clone())
+            .filter(|uuid| !uuid.is_empty())
+    }
+
     pub(crate) async fn connect(&self) -> Result<(), String> {
         self.0.connect().await
     }

@@ -12,6 +12,7 @@ use super::bundle::{self, BundleTokens};
 use super::endpoints::{self, paths};
 use super::error::{ApiError, Result};
 use super::forbidden_breaker::ForbiddenBreaker;
+use super::stream_report::{self, GrantLog, StreamGrant, StreamingEnd, StreamingStart};
 use qbz_models::*;
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0";
@@ -89,6 +90,9 @@ pub struct QobuzClient {
     /// post-outage account hiccup can't be escalated into a per-IP edge block
     /// by the no-backoff prefetch scheduler (issue #637).
     forbidden_breaker: Arc<ForbiddenBreaker>,
+    /// Format and blob of every stream URL this process was handed, for the
+    /// play reports (issue #21). See [`crate::stream_report`].
+    stream_grants: Arc<std::sync::Mutex<GrantLog>>,
 }
 
 impl Clone for QobuzClient {
@@ -104,6 +108,7 @@ impl Clone for QobuzClient {
             locale: Arc::clone(&self.locale),
             cmaf_session: Arc::clone(&self.cmaf_session),
             forbidden_breaker: Arc::clone(&self.forbidden_breaker),
+            stream_grants: Arc::clone(&self.stream_grants),
         }
     }
 }
@@ -134,6 +139,7 @@ impl QobuzClient {
             locale: Arc::new(RwLock::new("en".to_string())),
             cmaf_session: Arc::new(RwLock::new(None)),
             forbidden_breaker: Arc::new(ForbiddenBreaker::new()),
+            stream_grants: Arc::new(std::sync::Mutex::new(GrantLog::default())),
         })
     }
 
@@ -894,7 +900,7 @@ impl QobuzClient {
                     return Err(ApiError::TrackUnavailable(track_id));
                 }
 
-                Ok(StreamUrl {
+                let stream_url = StreamUrl {
                     url,
                     format_id: json["format_id"].as_u64().unwrap_or(0) as u32,
                     mime_type: json["mime_type"].as_str().unwrap_or("").to_string(),
@@ -904,7 +910,21 @@ impl QobuzClient {
                     restrictions,
                     sample: json["sample"].as_bool().unwrap_or(false),
                     duration_secs: json["duration"].as_u64(),
-                })
+                    blob: json["blob"].as_str().map(str::to_string),
+                };
+                // A restricted answer is not what plays: the fallback goes on
+                // to the next quality, which records its own.
+                if !stream_url.has_restrictions() {
+                    self.record_stream_grant(
+                        track_id,
+                        StreamGrant {
+                            format_id: stream_url.format_id,
+                            blob: stream_url.blob.clone(),
+                            sample: stream_url.sample,
+                        },
+                    );
+                }
+                Ok(stream_url)
             }
             StatusCode::BAD_REQUEST => Err(ApiError::InvalidAppSecret),
             StatusCode::UNAUTHORIZED => Err(ApiError::AuthenticationError(
@@ -1204,6 +1224,14 @@ impl QobuzClient {
                     }
 
                     let file_url: TrackFileUrl = response.json().await?;
+                    self.record_stream_grant(
+                        track_id,
+                        StreamGrant {
+                            format_id: file_url.format_id.unwrap_or(format_id),
+                            blob: file_url.blob.clone(),
+                            sample: file_url.sample,
+                        },
+                    );
                     log::info!(
                         "[CMAF] file/url result: segments={}, mime={:?}, sampling_rate={:?}",
                         file_url.n_segments,
@@ -1216,6 +1244,95 @@ impl QobuzClient {
             },
         )
         .await
+    }
+}
+
+// === Play reports (issue #21) ===
+
+impl QobuzClient {
+    fn record_stream_grant(&self, track_id: u64, grant: StreamGrant) {
+        if grant.blob.is_none() {
+            log::debug!("[PlayReport] the stream URL for track {track_id} carried no blob");
+        }
+        if let Ok(mut log) = self.stream_grants.lock() {
+            log.record(track_id, grant);
+        }
+    }
+
+    /// What the last stream URL fetched for `track_id` granted, if this
+    /// process fetched one.
+    pub fn stream_grant(&self, track_id: u64) -> Option<StreamGrant> {
+        self.stream_grants.lock().ok()?.get(track_id)
+    }
+
+    /// The account the reports are filed under: the logged-in user's, else
+    /// the one the Connect pairing's Bearer token names.
+    pub async fn reporting_user_id(&self) -> Option<u64> {
+        if let Some(session) = self.session.read().await.as_ref() {
+            return Some(session.user_id);
+        }
+        let jwt = self.bearer_api_jwt.read().await.clone()?;
+        match stream_report::user_id_from_jwt(&jwt) {
+            Ok(user_id) => Some(user_id),
+            Err(claims) => {
+                log::warn!(
+                    "[PlayReport] the Connect credential names no user id (its claims: {claims:?}); \
+                     reporting without one"
+                );
+                None
+            }
+        }
+    }
+
+    /// `POST /track/reportStreamingStart`.
+    pub async fn report_streaming_start(&self, events: &[StreamingStart]) -> Result<()> {
+        let user_id = self.reporting_user_id().await;
+        self.post_play_report(
+            paths::TRACK_REPORT_STREAMING_START,
+            stream_report::start_body(events, user_id),
+        )
+        .await
+    }
+
+    /// `POST /track/reportStreamingEndJson`. `software_version` is what the
+    /// report says sent it.
+    pub async fn report_streaming_end(
+        &self,
+        events: &[StreamingEnd],
+        software_version: &str,
+    ) -> Result<()> {
+        self.post_play_report(
+            paths::TRACK_REPORT_STREAMING_END,
+            stream_report::end_body(events, software_version),
+        )
+        .await
+    }
+
+    /// Reports wait out an open 403 breaker like everything else, but never
+    /// FEED it: a report endpoint refusing us says nothing about whether
+    /// streaming works, and must not be what stops the music.
+    async fn post_play_report(&self, path: &str, body: Value) -> Result<()> {
+        self.forbidden_guard()?;
+        let response = self
+            .http()?
+            .post(endpoints::build_url(path))
+            .headers(self.authenticated_headers().await?)
+            .timeout(std::time::Duration::from_secs(20))
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let preview = body_preview(response).await;
+        Err(if status == StatusCode::TOO_MANY_REQUESTS {
+            ApiError::RateLimited(30)
+        } else if status.is_server_error() {
+            ApiError::ServerError(status.as_u16())
+        } else {
+            ApiError::ApiResponse(format!("{path} answered {status}{preview}"))
+        })
     }
 }
 

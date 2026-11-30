@@ -13,6 +13,7 @@ mod mute;
 mod paths;
 mod qconnect;
 mod state;
+mod stream_reports;
 
 pub(crate) const API_VERSION: u32 = 1;
 
