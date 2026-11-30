@@ -5,6 +5,16 @@ tags on `main`.
 
 ## Unreleased
 
+### Added
+
+- **Plays are reported to Qobuz**, as the official players report them:
+  `reportStreamingStart` when a track starts and `reportStreamingEndJson`
+  with how long it was listened to when it stops (issue #21). The start
+  report is what Qobuz's own Last.fm scrobbling follows. Only tracks this
+  process streamed from Qobuz are reported, previews never; a report that
+  fails on the network is retried for a while, in memory only. The log says
+  what was reported, or why not, under `[PlayReport]`.
+
 ### Changed
 
 - **The log is in the XDG state folder.** It moves from `<data>/logs/pibuz.log`

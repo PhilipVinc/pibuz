@@ -189,6 +189,12 @@ pub(crate) async fn run(
     // that.
     let qconnect_control: Arc<std::sync::OnceLock<crate::qconnect::QconnectControl>> =
         Arc::new(std::sync::OnceLock::new());
+    // 11a. Play reports (issue #21): `reportStreamingStart` / `EndJson` for
+    //      every track this process streams. Reads the session's queue for the
+    //      play's context through the same cell. Holds only a Weak<AppRuntime>
+    //      upgraded per tick, but the cell's `QconnectControl` holds a strong
+    //      one, so it is shut down ahead of `drop(booted)` (#521).
+    let stream_reports = crate::stream_reports::spawn(&booted.runtime, qconnect_control.clone());
     let api = crate::api::serve(
         bound,
         crate::api::ApiState {
@@ -247,6 +253,7 @@ pub(crate) async fn run(
     // strong Arc<AppRuntime> for the span of each wake (#521 ordering).
     events_bridge.abort();
     let _ = events_bridge.await;
+    stream_reports.shutdown().await;
     // Stop the event-hook dispatcher (holds no Arc<AppRuntime>; order-free).
     if let Some(hooks) = hooks {
         hooks.abort();

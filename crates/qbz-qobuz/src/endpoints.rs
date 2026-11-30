@@ -13,6 +13,8 @@ pub(crate) mod paths {
     pub(crate) const TRACK_GET: &str = "/track/get";
     pub(crate) const TRACK_GET_LIST: &str = "/track/getList";
     pub(crate) const TRACK_GET_FILE_URL: &str = "/track/getFileUrl";
+    pub(crate) const TRACK_REPORT_STREAMING_START: &str = "/track/reportStreamingStart";
+    pub(crate) const TRACK_REPORT_STREAMING_END: &str = "/track/reportStreamingEndJson";
 
     // Album
     pub(crate) const ALBUM_GET: &str = "/album/get";

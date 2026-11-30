@@ -42,6 +42,7 @@ pub(crate) mod forbidden_breaker;
 pub mod link_resolver;
 pub mod redact;
 pub(crate) mod retry;
+pub mod stream_report;
 
 // Re-export main types
 pub use bundle::BundleTokens;

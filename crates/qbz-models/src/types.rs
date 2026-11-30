@@ -75,7 +75,7 @@ impl Quality {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSession {
     pub user_auth_token: String,
-    pub(crate) user_id: u64,
+    pub user_id: u64,
     pub(crate) email: String,
     pub(crate) display_name: String,
     pub(crate) subscription_label: String,
@@ -113,6 +113,9 @@ pub struct StreamUrl {
     /// (30 s), which is the only length the player can honour.
     #[serde(default)]
     pub duration_secs: Option<u64>,
+    /// The opaque token the end-of-stream play report hands back.
+    #[serde(default)]
+    pub blob: Option<String>,
 }
 
 impl StreamUrl {
@@ -231,6 +234,12 @@ pub struct TrackFileUrl {
     pub track_id: Option<u64>,
     #[serde(default)]
     pub restrictions: Vec<StreamRestriction>,
+    /// Qobuz's `sample` flag, as on [`StreamUrl`]: a preview, not the track.
+    #[serde(default)]
+    pub sample: bool,
+    /// The opaque token the end-of-stream play report hands back.
+    #[serde(default)]
+    pub blob: Option<String>,
 }
 
 // ============ Image Types ============
