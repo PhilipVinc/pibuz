@@ -1006,7 +1006,11 @@ where
 /// - A state-only command (pause, play): what our last state report named,
 ///   while the queue still holds it — the screen already shows it, and it
 ///   follows the audible track through gapless advances that no command named.
-/// - Otherwise the cached current track, the last thing the cloud ordered.
+/// - Otherwise the cached current track, the last thing the cloud ordered —
+///   unless the queue is empty. A cleared queue holds no items to name, and
+///   naming the cached ones anyway drew "Current track not found in queue nor
+///   autoplay" from the cloud (issue #20): the cache keeps them because the
+///   cloud marks "no track" with a sentinel the decoder reads as "unchanged".
 fn setstate_report_queue_items(
     named: Option<&QueueItem>,
     renderer: &QConnectRendererState,
@@ -1044,6 +1048,9 @@ fn setstate_report_queue_items(
             };
             return (Some(current), reported_next, Some(track_id));
         }
+    }
+    if queue.queue_items.is_empty() && queue.autoplay_items.is_empty() {
+        return (None, None, None);
     }
     match renderer.current_track.as_ref() {
         Some(item) => (Some(normalized(item)), next(), Some(item.track_id)),
@@ -2484,6 +2491,21 @@ mod tests {
         assert_eq!(
             setstate_report_queue_items(None, &renderer, &queue, None),
             (Some(0), Some(1), Some(101))
+        );
+    }
+
+    /// Issue #20: a cleared queue holds nothing to name, whatever the cached
+    /// renderer state still says.
+    #[test]
+    fn a_setstate_on_a_cleared_queue_names_no_item() {
+        let renderer = QConnectRendererState {
+            current_track: Some(queue_item(0, 101)),
+            next_track: Some(queue_item(1, 102)),
+            ..Default::default()
+        };
+        assert_eq!(
+            setstate_report_queue_items(None, &renderer, &queue_of(Vec::new()), Some((0, Some(1)))),
+            (None, None, None)
         );
     }
 
