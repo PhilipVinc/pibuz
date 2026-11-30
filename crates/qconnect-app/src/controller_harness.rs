@@ -570,6 +570,26 @@ impl QconnectRendererEngine for FakeEngine {
 
     async fn clear_queue(&self, keep_current: bool) {
         self.record(EngineCall::ClearQueue { keep_current });
+        // `QueueManager::clear`: keeping the current track keeps the row the
+        // cursor is on, as a one-track queue; otherwise nothing is left.
+        let mut player = self.player.lock().expect("fake player");
+        let kept = keep_current
+            .then(|| {
+                player
+                    .queue_index
+                    .and_then(|index| player.queue.get(index).cloned())
+            })
+            .flatten();
+        match kept {
+            Some(track) => {
+                player.queue = vec![track];
+                player.queue_index = Some(0);
+            }
+            None => {
+                player.queue.clear();
+                player.queue_index = None;
+            }
+        }
     }
 
     async fn play_index(&self, index: usize) -> Option<QueueTrack> {
@@ -1002,6 +1022,29 @@ impl VirtualController {
                     RendererCommandType::SrvrRndrSetState,
                     json!({ "playing_state": 3 }),
                 )]
+            })
+            .await;
+    }
+
+    /// Clear the queue. The cloud empties its queue (`QUEUE_CLEARED`) and, in
+    /// the same breath, stops the renderer with a SET_STATE whose tracks are
+    /// the `-1` "no track" sentinel — which the decoder hands on as `null` —
+    /// and which carries no position. Captured from the wire (issue #20).
+    pub(crate) async fn tap_clear_queue(&self) {
+        self.harness
+            .step("clear queue", |_| {
+                vec![
+                    queue_event("MESSAGE_TYPE_SRVR_CTRL_QUEUE_CLEARED", json!({})),
+                    renderer_command(
+                        RendererCommandType::SrvrRndrSetState,
+                        json!({
+                            "playing_state": 1,
+                            "current_position": null,
+                            "current_track": null,
+                            "next_track": null,
+                        }),
+                    ),
+                ]
             })
             .await;
     }
