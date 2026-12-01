@@ -2030,10 +2030,32 @@ async fn clearing_the_queue_while_paused_leaves_nothing_to_push_back() {
         .find(|(message_type, _)| message_type == "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED")
         .expect("the stop is answered");
     assert_eq!(answer["playing_state"], 1);
-    assert!(
-        answer["current_queue_item_id"].is_null() && answer["next_queue_item_id"].is_null(),
-        "the answer names items of a queue that no longer exists: {answer}"
+    // "No item" is stated as the cloud's own -1. Left out, it reads as item 0,
+    // which the cleared queue does not hold either: on a Pi the cloud refused
+    // every such report, dropped the renderer 18 s later, and never sent the
+    // SET_STATE for the next album the phone picked.
+    assert_eq!(
+        (
+            answer["current_queue_item_id"].as_i64(),
+            answer["next_queue_item_id"].as_i64()
+        ),
+        (Some(-1), Some(-1)),
+        "the answer must name no item, the way the cloud says it: {answer}"
     );
     assert_eq!(harness.view().transport, Transport::Stopped);
+
+    // The report loop goes on reporting the stopped player. It must say the
+    // same.
+    harness.report_tick().await;
+    let tick = harness.timeline();
+    let (_, report) = tick
+        .last()
+        .and_then(|step| step.reports.last())
+        .expect("the tick reported");
+    assert_eq!(
+        report["current_queue_item_id"].as_i64(),
+        Some(-1),
+        "the report loop names an item of the cleared queue: {report}"
+    );
     harness.assert_invariants();
 }

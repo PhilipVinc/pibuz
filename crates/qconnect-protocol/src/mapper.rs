@@ -1304,6 +1304,34 @@ mod tests {
         assert_eq!(state.next_queue_item_id, Some(18));
     }
 
+    /// Issue #20: "no item" is the cloud's own -1, and it must reach the wire
+    /// as -1. Dropped like 0, it would read as item 0 — the very thing it
+    /// exists to avoid.
+    #[test]
+    fn encodes_renderer_state_updated_with_no_item_as_minus_one() {
+        let report = RendererReport::new(
+            RendererReportType::RndrSrvrStateUpdated,
+            "9b7db27a-efac-4fc4-9f22-6034b4444697",
+            QueueVersion::new(7, 2),
+            json!({
+                "playing_state": 1,
+                "current_queue_item_id": -1,
+                "next_queue_item_id": -1
+            }),
+        );
+
+        let payload = encode_renderer_report_batch(&report).expect("renderer report batch");
+        let decoded = QConnectMessages::decode(payload.as_slice()).expect("decode batch");
+        let state = decoded.messages[0]
+            .rndr_srvr_state_updated
+            .as_ref()
+            .and_then(|payload| payload.state.as_ref())
+            .expect("state payload");
+
+        assert_eq!(state.current_queue_item_id, Some(-1));
+        assert_eq!(state.next_queue_item_id, Some(-1));
+    }
+
     #[test]
     fn build_renderer_outbound_envelope_uses_renderer_message_type() {
         let report = RendererReport::new(
