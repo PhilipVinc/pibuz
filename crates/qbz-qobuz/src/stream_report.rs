@@ -125,6 +125,29 @@ pub(crate) fn end_body(events: &[StreamingEnd], software_version: &str) -> Value
     })
 }
 
+/// Whether a 2xx answer to a report says it was taken. Qobuz answers
+/// `{"status": "success"}`; any other `status` is a refusal however the
+/// request was answered. `require_status` is for the end report, whose answer
+/// is only a yes when it says so. `Err` holds the start of the answer, for
+/// the log.
+pub(crate) fn check_answer(body: &str, require_status: bool) -> std::result::Result<(), String> {
+    let status = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|answer| answer.get("status")?.as_str().map(str::to_string));
+    match status.as_deref() {
+        Some("success") => Ok(()),
+        None if !require_status => Ok(()),
+        _ => {
+            let body = body.trim();
+            Err(if body.is_empty() {
+                "<empty body>".to_string()
+            } else {
+                body.chars().take(200).collect()
+            })
+        }
+    }
+}
+
 /// `2026-11-17T00:58:36.642Z`, the web player's form.
 fn iso_8601_millis(at: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(at)
@@ -133,8 +156,10 @@ fn iso_8601_millis(at: SystemTime) -> String {
 }
 
 /// The claims a Qobuz JWT might carry the account id under, most specific
-/// first. Which one it uses is not documented; `sub` is the JWT standard's.
-const USER_ID_CLAIMS: [&str; 4] = ["user_id", "userId", "uid", "sub"];
+/// first. The Connect pairing credential carries it as `quid` (seen on a Pi,
+/// 2026-12-01: its claims are `exp`, `iat`, `iss`, `qaid`, `quid`); the rest
+/// are guesses for tokens not seen yet, `sub` being the JWT standard's.
+const USER_ID_CLAIMS: [&str; 5] = ["quid", "user_id", "userId", "uid", "sub"];
 
 /// The account id in a JWT's claims, without verifying the token — it is our
 /// own credential, and this only reads who it says it is.
@@ -238,6 +263,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_success_status_is_a_yes() {
+        assert_eq!(check_answer(r#"{"status":"success"}"#, true), Ok(()));
+        assert_eq!(check_answer(r#"{"status":"success"}"#, false), Ok(()));
+        assert!(check_answer(r#"{"status":"error","code":400}"#, false).is_err());
+        assert!(
+            check_answer("", true).is_err(),
+            "an end report is only taken when the answer says so"
+        );
+        assert!(check_answer(r#"{"ok":1}"#, true).is_err());
+        assert_eq!(
+            check_answer("", false),
+            Ok(()),
+            "a start report answered 2xx without a status was taken"
+        );
+    }
+
     fn jwt(claims: Value) -> String {
         use base64::Engine;
         let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -262,6 +304,11 @@ mod tests {
             user_id_from_jwt(&jwt(json!({"user_id": 7, "sub": "other"}))),
             Ok(7),
             "the specific claim outranks the generic one"
+        );
+        assert_eq!(
+            user_id_from_jwt(&jwt(json!({"exp": 1, "qaid": 2, "quid": 1705826}))),
+            Ok(1705826),
+            "the Connect credential's shape"
         );
     }
 
