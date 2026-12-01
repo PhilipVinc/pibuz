@@ -1011,6 +1011,10 @@ where
 ///   naming the cached ones anyway drew "Current track not found in queue nor
 ///   autoplay" from the cloud (issue #20): the cache keeps them because the
 ///   cloud marks "no track" with a sentinel the decoder reads as "unchanged".
+///   Naming none does not silence the cloud entirely: the wire drops a field
+///   at its default, so `None` reaches it as item 0, which an empty queue does
+///   not hold either. Seen on a Pi, harmless; the cloud's own "no track" is
+///   `-1`, and sending that is untested.
 fn setstate_report_queue_items(
     named: Option<&QueueItem>,
     renderer: &QConnectRendererState,
