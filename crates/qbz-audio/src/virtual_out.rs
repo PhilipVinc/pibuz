@@ -44,6 +44,13 @@
 //!   stands still with the device running, so the ring never frees room. A
 //!   write waiting for room fails once it has waited as long as the ALSA path
 //!   would ([`WriteStall`]) instead of hanging the writer for ever.
+//! - **Buffering the delay does not count.** With
+//!   [`VirtualAudioOut::with_downstream_ms`], frames leave the ring for a
+//!   stage behind it the moment there is room there, and only the ring is
+//!   reported as delay. That is moOde with CamillaDSP on: the `cdsp` ALSA plugin
+//!   counts its own ring and its 2 KB pipe, and not the chunks CamillaDSP holds
+//!   past the pipe, so a running stream takes that much audio at once and the
+//!   writer reads it as played.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -81,6 +88,9 @@ pub struct VirtualAudioOut {
     buffer_frames: usize,
     period_frames: usize,
     speed: f64,
+    /// Frames a stage past the ring can hold that `delay_frames` does not
+    /// count. Zero for a device whose delay is the whole story.
+    downstream_frames: u64,
     clock: Mutex<Clock>,
     /// Frames handed over, ever. Monotonic across a discard, so a test can tell
     /// "played twice" from "played once".
@@ -116,6 +126,7 @@ impl VirtualAudioOut {
             buffer_frames,
             period_frames: (buffer_frames / 4).max(1),
             speed: speed.max(0.01),
+            downstream_frames: 0,
             clock: Mutex::new(Clock {
                 state: ClockState::Prepared,
                 played: 0,
@@ -131,6 +142,24 @@ impl VirtualAudioOut {
             tape: Mutex::new(None),
             mixer_writes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Put `ms` of buffering behind the ring that the delay does not report:
+    /// the `cdsp` plugin feeding CamillaDSP.
+    ///
+    /// While the clock runs, frames move from the ring into that stage as soon
+    /// as it has room, and the stage plays out at the device's rate. Only the
+    /// ring is reported as delay, so a stream that has just started takes the
+    /// ring plus the whole stage at once, and `handed - delay` jumps by the
+    /// stage.
+    ///
+    /// The stage is emptied by the same things that empty the ring (a discard,
+    /// a stop) because on the real chain it drains while nothing is fed. What
+    /// is in it is never reported to anyone: `snapshot`'s `played + queued`
+    /// falls short of `written` by what the stage holds.
+    pub fn with_downstream_ms(mut self, ms: u32) -> Self {
+        self.downstream_frames = (u64::from(self.sample_rate) * u64::from(ms)) / 1000;
+        self
     }
 
     /// Every `set_hardware_volume` call so far, in order. The device still
@@ -188,6 +217,9 @@ impl VirtualAudioOut {
     /// clock advances between the two calls, so `played + delay` need not equal
     /// `written` even though the invariant holds at every instant. Anything
     /// asserting on the relationship has to sample it atomically.
+    ///
+    /// On a device built [`Self::with_downstream_ms`], `played + queued` falls
+    /// short of `written` by what the hidden stage holds.
     pub fn snapshot(&self) -> (u64, usize, u64) {
         let mut clock = self.clock.lock().expect("clock");
         self.advance(&mut clock);
@@ -259,12 +291,17 @@ impl VirtualAudioOut {
         }
     }
 
-    /// Queued frames, and whether the clock should now auto-start. Caller holds
-    /// the lock.
+    /// Frames still in the ring. Caller holds the lock.
+    ///
+    /// A running clock has already moved what the downstream stage has room
+    /// for out of the ring; a prepared one has moved nothing.
     fn queued(&self, clock: &Clock) -> usize {
-        self.written
-            .load(Ordering::Acquire)
-            .saturating_sub(clock.played) as usize
+        let moved = if clock.state == ClockState::Running {
+            clock.played.saturating_add(self.downstream_frames)
+        } else {
+            clock.played
+        };
+        self.written.load(Ordering::Acquire).saturating_sub(moved) as usize
     }
 
     /// Accept up to `frames`, blocking (in virtual time) until there is room.
@@ -444,7 +481,8 @@ impl AudioOut for VirtualAudioOut {
             {
                 let mut clock = self.clock.lock().expect("clock");
                 self.advance(&mut clock);
-                if self.queued(&clock) == 0 {
+                // The downstream stage too: the tail is out once it is heard.
+                if clock.played >= self.written.load(Ordering::Acquire) {
                     clock.state = ClockState::Prepared;
                     return Ok(());
                 }
@@ -620,6 +658,40 @@ mod tests {
         assert_eq!(out.delay_frames(), 0, "a dead device owes nothing");
         assert!(!out.is_running(), "and never gets going");
         assert_eq!(out.frames_lost(), lost_at_death + ten_rings as u64);
+    }
+
+    /// The `cdsp` chain as the writer sees it: once the clock runs, the ring
+    /// AND the stage behind it are taken at once, the delay owns up to the
+    /// ring only, and nothing is heard any faster for it.
+    #[test]
+    fn a_downstream_stage_takes_audio_the_delay_does_not_report() {
+        let out = VirtualAudioOut::new(44_100, 2, 125, 1.0).with_downstream_ms(750);
+        let ring = out.buffer_frames();
+        let stage = 44_100 * 750 / 1000;
+        let started = Instant::now();
+        let accepted = out
+            .write_f32(&vec![0.1f32; (ring + stage) * 2], &cancel())
+            .unwrap();
+
+        assert_eq!(accepted, ring + stage, "the stage has room from the start");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "took {:?}: the stage did not take its share at once",
+            started.elapsed()
+        );
+        let (played, queued, written) = out.snapshot();
+        assert!(
+            queued <= ring,
+            "the delay reported {queued} of a {ring}-frame ring"
+        );
+        assert!(
+            played < 44_100 / 10,
+            "{played} frames heard: the stage was taken as played"
+        );
+        assert!(
+            written - played - queued as u64 >= stage as u64 - 44_100 / 10,
+            "the stage is not holding what it took"
+        );
     }
 
     #[test]
