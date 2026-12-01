@@ -3,7 +3,7 @@
 Notable changes per release. Versions are plain semver; releases are `vX.Y.Z`
 tags on `main`.
 
-## Unreleased
+## 2.9.0 — 2026-12-02
 
 ### Added
 
