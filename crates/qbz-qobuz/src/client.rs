@@ -1249,6 +1249,13 @@ impl QobuzClient {
 
 // === Play reports (issue #21) ===
 
+/// The two report endpoints take their bodies differently.
+enum PlayReportBody {
+    /// `events=<JSON array>`, form-encoded.
+    Form(String),
+    Json(Value),
+}
+
 impl QobuzClient {
     fn record_stream_grant(&self, track_id: u64, grant: StreamGrant) {
         if grant.blob.is_none() {
@@ -1284,18 +1291,20 @@ impl QobuzClient {
         }
     }
 
-    /// `POST /track/reportStreamingStart`.
+    /// `POST /track/reportStreamingStart`. A FORM, not a JSON body: the
+    /// events array travels as the `events` field, as the web player sends it.
     pub async fn report_streaming_start(&self, events: &[StreamingStart]) -> Result<()> {
         let user_id = self.reporting_user_id().await;
+        let events = stream_report::start_body(events, user_id).to_string();
         self.post_play_report(
             paths::TRACK_REPORT_STREAMING_START,
-            stream_report::start_body(events, user_id),
+            PlayReportBody::Form(events),
         )
         .await
     }
 
-    /// `POST /track/reportStreamingEndJson`. `software_version` is what the
-    /// report says sent it.
+    /// `POST /track/reportStreamingEndJson`, a JSON body. `software_version`
+    /// is what the report says sent it.
     pub async fn report_streaming_end(
         &self,
         events: &[StreamingEnd],
@@ -1303,7 +1312,7 @@ impl QobuzClient {
     ) -> Result<()> {
         self.post_play_report(
             paths::TRACK_REPORT_STREAMING_END,
-            stream_report::end_body(events, software_version),
+            PlayReportBody::Json(stream_report::end_body(events, software_version)),
         )
         .await
     }
@@ -1311,28 +1320,33 @@ impl QobuzClient {
     /// Reports wait out an open 403 breaker like everything else, but never
     /// FEED it: a report endpoint refusing us says nothing about whether
     /// streaming works, and must not be what stops the music.
-    async fn post_play_report(&self, path: &str, body: Value) -> Result<()> {
+    async fn post_play_report(&self, path: &str, body: PlayReportBody) -> Result<()> {
         self.forbidden_guard()?;
-        let response = self
+        let request = self
             .http()?
             .post(endpoints::build_url(path))
             .headers(self.authenticated_headers().await?)
-            .timeout(std::time::Duration::from_secs(20))
-            .json(&body)
-            .send()
-            .await?;
+            .timeout(std::time::Duration::from_secs(20));
+        let require_success_status = matches!(body, PlayReportBody::Json(_));
+        let request = match body {
+            PlayReportBody::Form(events) => request.form(&[("events", events)]),
+            PlayReportBody::Json(body) => request.json(&body),
+        };
+        let response = request.send().await?;
         let status = response.status();
-        if status.is_success() {
-            return Ok(());
+        if !status.is_success() {
+            let preview = body_preview(response).await;
+            return Err(if status == StatusCode::TOO_MANY_REQUESTS {
+                ApiError::RateLimited(30)
+            } else if status.is_server_error() {
+                ApiError::ServerError(status.as_u16())
+            } else {
+                ApiError::ApiResponse(format!("{path} answered {status}{preview}"))
+            });
         }
-        let preview = body_preview(response).await;
-        Err(if status == StatusCode::TOO_MANY_REQUESTS {
-            ApiError::RateLimited(30)
-        } else if status.is_server_error() {
-            ApiError::ServerError(status.as_u16())
-        } else {
-            ApiError::ApiResponse(format!("{path} answered {status}{preview}"))
-        })
+        let text = response.text().await.unwrap_or_default();
+        stream_report::check_answer(&text, require_success_status)
+            .map_err(|answer| ApiError::ApiResponse(format!("{path} answered {answer}")))
     }
 }
 

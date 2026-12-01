@@ -12,8 +12,9 @@ tags on `main`.
   with how long it was listened to when it stops (issue #21). The start
   report is what Qobuz's own Last.fm scrobbling follows. Only tracks this
   process streamed from Qobuz are reported, previews never; a report that
-  fails on the network is retried for a while, in memory only. The log says
-  what was reported, or why not, under `[PlayReport]`.
+  fails on the network is retried for a while, in memory only, and the play
+  in progress when the daemon stops gets one last try. The log says what was
+  reported, or why not, under `[PlayReport]`.
 
 ### Changed
 
