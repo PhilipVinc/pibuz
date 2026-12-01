@@ -323,6 +323,34 @@ pub(crate) fn normalize_current_queue_item_id_from_queue_state(
     }
 }
 
+/// The cloud's own "no track here": it names a SET_STATE's missing track with
+/// `queue_item_id = -1` (see the decoder's `renderer_occurrence_to_json`).
+pub(crate) const NO_QUEUE_ITEM: i64 = -1;
+
+/// The `(current, next)` queue item ids a state report puts on the wire, from
+/// the ones it resolved.
+///
+/// While the queue is empty there is no item to name, and that has to be SAID:
+/// the wire drops a field at its default, so an item left out reaches the cloud
+/// as item 0, which an empty queue does not hold either. After a clear the
+/// cloud refused every such report with "Current track not found in queue nor
+/// autoplay", dropped the renderer 18 s later, and never sent the SET_STATE for
+/// the next album the phone picked (issue #20). Both are stated as
+/// [`NO_QUEUE_ITEM`], the cloud's own word for it.
+///
+/// With a queue, the resolved ids pass through unchanged — the empty queue is
+/// the one case seen to go wrong, and the only one this changes.
+pub fn reported_queue_item_ids(
+    queue: &QConnectQueueState,
+    current: Option<u64>,
+    next: Option<u64>,
+) -> (Option<i64>, Option<i64>) {
+    if queue.queue_items.is_empty() && queue.autoplay_items.is_empty() {
+        return (Some(NO_QUEUE_ITEM), Some(NO_QUEUE_ITEM));
+    }
+    (current.map(|id| id as i64), next.map(|id| id as i64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +369,29 @@ mod tests {
             queue_items: items,
             ..Default::default()
         }
+    }
+
+    /// Issue #20: an empty queue's report says "no item" in the cloud's own
+    /// words; any queue, autoplay included, passes the resolved ids through.
+    #[test]
+    fn only_an_empty_queue_reports_no_item() {
+        assert_eq!(
+            reported_queue_item_ids(&queue(Vec::new()), Some(3), Some(4)),
+            (Some(NO_QUEUE_ITEM), Some(NO_QUEUE_ITEM)),
+            "whatever was resolved, an empty queue holds none of it"
+        );
+        assert_eq!(
+            reported_queue_item_ids(&queue(vec![item(0, 10), item(1, 11)]), Some(0), None),
+            (Some(0), None)
+        );
+        let autoplay_only = QConnectQueueState {
+            autoplay_items: vec![item(7, 70)],
+            ..Default::default()
+        };
+        assert_eq!(
+            reported_queue_item_ids(&autoplay_only, Some(7), None),
+            (Some(7), None)
+        );
     }
 
     /// Regression: a fresh album is pushed, but the cached renderer projection

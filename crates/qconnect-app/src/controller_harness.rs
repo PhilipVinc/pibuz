@@ -826,12 +826,7 @@ fn fold_report_into_view(view: &mut ControllerView, message_type: &str, payload:
             if let Some(position) = payload.get("current_position") {
                 view.elapsed_ms = as_stated_ms(position);
             }
-            view.track_id = Some(
-                payload
-                    .get("current_queue_item_id")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
+            view.track_id = named_queue_item(payload);
         }
         "MESSAGE_TYPE_RNDR_SRVR_VOLUME_CHANGED" => {
             if let Some(volume) = payload.get("volume").and_then(Value::as_i64) {
@@ -844,6 +839,17 @@ fn fold_report_into_view(view: &mut ControllerView, message_type: &str, payload:
             }
         }
         _ => {}
+    }
+}
+
+/// The queue item a state report names, as the cloud reads it: a missing one
+/// is item 0 (see [`fold_report_into_view`]), and a negative one is the
+/// cloud's own "no track here", which names nothing.
+fn named_queue_item(payload: &Value) -> Option<u64> {
+    match payload.get("current_queue_item_id").and_then(Value::as_i64) {
+        Some(id) if id < 0 => None,
+        Some(id) => Some(id as u64),
+        None => Some(0),
     }
 }
 
@@ -885,6 +891,9 @@ pub(crate) struct Step {
     pub(crate) audible_track: u64,
     /// Track ids in the queue the CLOUD holds.
     pub(crate) cloud_queue: Vec<u64>,
+    /// The queue item ids a state report may name: every item the cloud's
+    /// queue or autoplay holds, a fresh release's placeholder head as 0.
+    pub(crate) cloud_reportable_items: Vec<u64>,
     /// The track the SCREEN names: its queue item looked up in the cloud's
     /// queue. `None` when the screen names nothing, or an item that queue does
     /// not hold.
@@ -1457,7 +1466,22 @@ impl HarnessInner {
         } else {
             0
         };
-        let cloud_items = self.app.queue_state_snapshot().await.queue_items;
+        let cloud_state = self.app.queue_state_snapshot().await;
+        let cloud_reportable_items = (0..cloud_state.queue_items.len())
+            .map(|index| {
+                crate::queue_resolution::normalize_current_queue_item_id_from_queue_state(
+                    &cloud_state,
+                    index,
+                )
+            })
+            .chain(
+                cloud_state
+                    .autoplay_items
+                    .iter()
+                    .map(|item| item.queue_item_id),
+            )
+            .collect();
+        let cloud_items = cloud_state.queue_items;
         let cloud_queue = cloud_items.iter().map(|item| item.track_id).collect();
         let view = self.cloud.view();
         let screen_track = view.track_id.and_then(|queue_item_id| {
@@ -1477,6 +1501,7 @@ impl HarnessInner {
             cursor_track,
             audible_track,
             cloud_queue,
+            cloud_reportable_items,
             screen_track,
             screen_track_length_ms: screen_track
                 .map(|track_id| self.engine.length_secs(track_id) * 1000),
@@ -1975,6 +2000,32 @@ impl ControllerHarness {
                     ));
                 }
             }
+            // 9. While the cloud's queue is empty, a state report names no
+            //    item, and says so. The cloud refuses a report naming an item
+            //    it does not hold with "Current track not found in queue nor
+            //    autoplay" — and after a cleared queue it went on to drop the
+            //    renderer and stopped driving it, so the next album the phone
+            //    sent never played (issue #20). Leaving the item out is not
+            //    "none": that reads as item 0.
+            //
+            //    Only the EMPTY queue is checked. With a queue, several gesture
+            //    helpers make the cloud name items by ids the pushed queue does
+            //    not hold, and the renderer rightly repeats what it was told;
+            //    checking those would test the helpers, not the renderer.
+            for (message_type, payload) in &step.reports {
+                if message_type != "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED"
+                    || !step.cloud_reportable_items.is_empty()
+                {
+                    continue;
+                }
+                if let Some(item) = named_queue_item(payload) {
+                    violations.push(format!(
+                        "'{}': a state report names queue item {item} of an empty queue — \
+                         \"Current track not found in queue nor autoplay\"",
+                        step.label
+                    ));
+                }
+            }
             previous = Some(step);
         }
 
@@ -2104,6 +2155,13 @@ impl ControllerHarness {
             state.last_renderer_track_id = Some(audible_track_id);
             state.last_renderer_next_track_id = next_track_id;
         }
+
+        // Mirrors the daemon's last step: the shared rule, not a copy of it.
+        let (queue_item_id, next_queue_item_id) = crate::queue_resolution::reported_queue_item_ids(
+            &queue,
+            queue_item_id,
+            next_queue_item_id,
+        );
 
         self.inner
             .app

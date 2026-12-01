@@ -794,12 +794,26 @@ where
                 if is_substantive {
                     let (current_queue_item_id, next_queue_item_id, answer_track_id) = {
                         let state = self.state.lock().await;
-                        setstate_report_queue_items(
+                        let (current, next, track_id) = setstate_report_queue_items(
                             current_track.as_ref(),
                             renderer,
                             &state.queue,
                             state.reported_queue_items,
-                        )
+                        );
+                        // A track the command named is the cloud's own word,
+                        // whatever the queue we hold says yet — it can arrive
+                        // ahead of the queue. Otherwise an empty queue names
+                        // none, and says so.
+                        let (current, next) = if current_track.is_some() {
+                            (current.map(|id| id as i64), next.map(|id| id as i64))
+                        } else {
+                            crate::queue_resolution::reported_queue_item_ids(
+                                &state.queue,
+                                current,
+                                next,
+                            )
+                        };
+                        (current, next, track_id)
                     };
                     // The length of the track this answer names. For a SetState
                     // naming a track that is the catalog's: the renderer's own
@@ -827,11 +841,15 @@ where
                         renderer.current_duration_ms.or(catalog_length_ms)
                     };
                     log::info!(
-                        "[QConnect/Report] SetState report: playing={:?} pos={:?} track={:?} next={:?} qv={}.{}",
+                        // What the answer NAMES, not the cached renderer state:
+                        // after a clear the cache still held the cleared tracks,
+                        // and logging it hid what was really sent (issue #20).
+                        "[QConnect/Report] SetState report: playing={:?} pos={:?} track={:?} item={:?} next_item={:?} qv={}.{}",
                         renderer.playing_state,
                         renderer.current_position_ms,
-                        renderer.current_track.as_ref().map(|t| (t.track_id, t.queue_item_id)),
-                        renderer.next_track.as_ref().map(|t| (t.track_id, t.queue_item_id)),
+                        answer_track_id,
+                        current_queue_item_id,
+                        next_queue_item_id,
                         queue_version_ref.major,
                         queue_version_ref.minor
                     );
@@ -975,23 +993,26 @@ where
     /// commands, so after a gapless advance it still names the track the cloud
     /// last ordered. The report loop names the AUDIBLE track.
     async fn send_renderer_report(&self, report: RendererReport) -> Result<(), QconnectAppError> {
+        // What this report names, for the next state-only answer: an item, or
+        // — stated as `NO_QUEUE_ITEM` — none, which forgets the last one named.
+        // A report that leaves the item out changes nothing.
         let reported = (report.message_type() == "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED")
             .then(|| {
-                let current = report
-                    .payload
-                    .get("current_queue_item_id")
-                    .and_then(Value::as_u64)?;
+                let current = report.payload.get("current_queue_item_id")?.as_i64()?;
+                if current == crate::queue_resolution::NO_QUEUE_ITEM {
+                    return Some(None);
+                }
                 let next = report
                     .payload
                     .get("next_queue_item_id")
                     .and_then(Value::as_u64);
-                Some((current, next))
+                Some(Some((u64::try_from(current).ok()?, next)))
             })
             .flatten();
         let envelope = build_qconnect_renderer_outbound_envelope(report)?;
         self.transport.send(envelope).await?;
         if let Some(reported) = reported {
-            self.state.lock().await.reported_queue_items = Some(reported);
+            self.state.lock().await.reported_queue_items = reported;
         }
         Ok(())
     }
@@ -1011,10 +1032,9 @@ where
 ///   naming the cached ones anyway drew "Current track not found in queue nor
 ///   autoplay" from the cloud (issue #20): the cache keeps them because the
 ///   cloud marks "no track" with a sentinel the decoder reads as "unchanged".
-///   Naming none does not silence the cloud entirely: the wire drops a field
-///   at its default, so `None` reaches it as item 0, which an empty queue does
-///   not hold either. Seen on a Pi, harmless; the cloud's own "no track" is
-///   `-1`, and sending that is untested.
+///   `None` here is not yet what goes on the wire: the caller states it as the
+///   cloud's own `-1` (`queue_resolution::reported_queue_item_ids`), because
+///   left out it reads as item 0, which an empty queue does not hold either.
 fn setstate_report_queue_items(
     named: Option<&QueueItem>,
     renderer: &QConnectRendererState,

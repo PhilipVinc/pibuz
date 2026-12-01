@@ -125,7 +125,11 @@ pub(crate) async fn report_playback_state(
 
     let (current_qid, next_qid) =
         resolve_queue_item_ids_by_track_id(app, sync_state, track_id).await;
-    let queue_version = app.queue_state_snapshot().await.version;
+    let queue = app.queue_state_snapshot().await;
+    let queue_version = queue.version;
+    // An empty queue's "no item" is stated, not left out (issue #20).
+    let (current_qid, next_qid) =
+        qconnect_app::queue_resolution::reported_queue_item_ids(&queue, current_qid, next_qid);
 
     let report = RendererReport::new(
         RendererReportType::RndrSrvrStateUpdated,
