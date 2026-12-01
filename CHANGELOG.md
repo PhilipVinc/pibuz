@@ -25,6 +25,17 @@ tags on `main`.
 
 ### Fixed
 
+- **Playback through CamillaDSP no longer stops after two seconds** (issue
+  #22). With CamillaDSP on, moOde sends `_audioout` through the `cdsp` ALSA
+  plugin, whose delay does not count the audio CamillaDSP holds behind it. A
+  stream that has just started fills that buffer faster than real time, and
+  the check for a DAC that stopped converting took it for a dead device:
+  "the output device stopped converting audio: it took 1.4 s in 705 ms",
+  then the same after the reopen, then a stop. A start, and a resume after a
+  pause, may now take up to 1.5 s of audio beyond the clock once, within their
+  first two seconds. A device that is really dead from the start is caught up
+  to that much later; one that dies mid-track is caught exactly as before.
+  `audio.alsa_buffer_ms = 500`, the workaround, is no longer needed.
 - **A pause of more than two seconds no longer skips the next track.** Such a
   pause releases the audio device, and the next track, already fetched and
   queued for a gapless hand-off, went with it while the player still counted

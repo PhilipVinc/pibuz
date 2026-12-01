@@ -1166,6 +1166,11 @@ fn alsa_writer_thread(
                 "[ALSA Direct Engine] Paused — {unplayed_audio} frames taken back from the device"
             );
         }
+        if playing && !was_playing {
+            // Starting, or resuming: the pause edge dropped the PCM, and
+            // whatever sits behind it has drained meanwhile.
+            clock_watch.rearm();
+        }
         was_playing = playing;
 
         if !playing {
@@ -1446,6 +1451,19 @@ fn alsa_writer_thread(
 /// after the reopen, races at the speed the audio arrives, and for Hi-Res over
 /// Wi-Fi that can be a small multiple of real time.
 ///
+/// One jump is legitimate and does not fit in the burst: a chain behind the
+/// PCM whose buffering its delay does not report, FILLING. moOde with
+/// CamillaDSP on routes `_audioout` through the `cdsp` plugin, whose delay
+/// counts its own ring and a 2 KB pipe and not the chunks CamillaDSP holds
+/// past the pipe — most of a second at 44.1 kHz — and the plugin feeds an
+/// empty pipe at twice real time, so a stream that has just started reads as
+/// "1.4 s in 705 ms" (issue #22). That happens once per start, so it is paid
+/// from a separate [`Self::FILL`] that does not refill: armed when the stream
+/// starts and again by [`Self::rearm`] when it resumes (a pause empties the
+/// chain), drawn only once the burst is spent, and forfeit [`Self::FILL_WINDOW`]
+/// after the clock first moves. A race that begins after the window is judged
+/// exactly as before; a device dead from the start loses up to `FILL` more.
+///
 /// What it cannot see: a device that consumes at the right speed and plays
 /// nothing — CamillaDSP behind snd-aloop, whose loopback keeps clocking while
 /// the DAC behind it is dead. And a clock that stops instead of racing never
@@ -1459,8 +1477,26 @@ pub(crate) struct ClockWatch {
     frames_per_sec: f64,
     /// The most the budget holds.
     cap: f64,
+    /// [`Self::FILL`] in frames: what a fresh start's reserve holds.
+    fill_frames: f64,
+    /// [`Self::FILL_WINDOW`] in wall time, at the device's clock speed.
+    fill_window: Duration,
+    /// The start-up reserve, and how long it lasts.
+    fill: Fill,
     /// The previous reading, once there is one.
     last: Option<Reading>,
+}
+
+/// The one-off reserve for a chain filling after a start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fill {
+    /// Full, waiting for the clock to move: the window opens then, not when
+    /// the stream opens, since the first audio can be seconds behind that.
+    Armed,
+    /// What is left of it, until when.
+    Open { left: f64, until: Instant },
+    /// Spent or forfeit.
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1499,13 +1535,40 @@ impl ClockWatch {
     /// scheduled on time.
     const BURST: Duration = Duration::from_millis(250);
 
+    /// Audio a start may take beyond the budget, once, into buffering the
+    /// device's delay does not count. CamillaDSP at moOde's defaults holds
+    /// roughly 0.65 s at 44.1 kHz (4096-frame chunks, queue limit 1), of which
+    /// the tolerance pays a quarter while it fills; this covers a chain about
+    /// twice that. Frames of audio like the rings, so not scaled by speed.
+    const FILL: Duration = Duration::from_millis(1_500);
+
+    /// How long after the clock first moves the reserve may be drawn. The
+    /// `cdsp` plugin fills at twice real time, so its chain is full well
+    /// inside this; a device dead from the start is judged as before once it
+    /// closes.
+    const FILL_WINDOW: Duration = Duration::from_secs(2);
+
     pub(crate) fn new(sample_rate: u32, clock_speed: f64, buffer_frames: usize) -> Self {
-        let frames_per_sec = f64::from(sample_rate) * clock_speed.max(0.0);
+        let speed = clock_speed.max(0.0);
+        let frames_per_sec = f64::from(sample_rate) * speed;
         Self {
             frames_per_sec,
             cap: 2.0 * buffer_frames as f64 + frames_per_sec * Self::BURST.as_secs_f64(),
+            fill_frames: f64::from(sample_rate) * Self::FILL.as_secs_f64(),
+            fill_window: if speed > 0.0 {
+                Self::FILL_WINDOW.div_f64(speed)
+            } else {
+                Self::FILL_WINDOW
+            },
+            fill: Fill::Armed,
             last: None,
         }
+    }
+
+    /// The device is starting again after a pause: whatever sits behind it
+    /// has drained, and filling it is not a race.
+    pub(crate) fn rearm(&mut self) {
+        self.fill = Fill::Armed;
     }
 
     /// Take a clock reading. `Some` when the device has consumed more than
@@ -1530,6 +1593,27 @@ impl ClockWatch {
         reading.credit = refilled.min(self.cap) - advance as f64;
         reading.furthest = reading.furthest.max(played_total);
         reading.at = now;
+
+        // The start-up reserve: opened by the first movement, paid from only
+        // once the budget is spent, and gone when its window closes.
+        if self.fill == Fill::Armed && advance > 0 {
+            self.fill = Fill::Open {
+                left: self.fill_frames,
+                until: now + self.fill_window,
+            };
+        }
+        if let Fill::Open { left, until } = self.fill {
+            if now >= until {
+                self.fill = Fill::Closed;
+            } else if reading.credit < 0.0 {
+                let drawn = left.min(-reading.credit);
+                reading.credit += drawn;
+                self.fill = Fill::Open {
+                    left: left - drawn,
+                    until,
+                };
+            }
+        }
 
         if reading.credit < 0.0 {
             self.last = None;
@@ -1881,15 +1965,16 @@ mod clock_watch_tests {
         assert_eq!(stall.last_good_frames, healthy_until);
     }
 
-    /// The Pi's numbers: about 15x, decode-limited. Caught within a fraction of
+    /// The Pi's numbers: about 15x, decode-limited, mid-track — past the
+    /// start-up fill window, as it was on the Pi. Caught within a fraction of
     /// a second, with the position handed back from before the race began.
     #[test]
     fn a_fifteen_times_race_trips_at_once_from_where_it_began() {
         let mut watch = ClockWatch::new(RATE, 1.0, RING);
         let t0 = Instant::now();
-        assert_eq!(run(&mut watch, t0, 0, ms(10), 441, 100), None);
-        let healthy_until = 441 * 100;
-        let t1 = t0 + ms(1_000);
+        assert_eq!(run(&mut watch, t0, 0, ms(10), 441, 300), None);
+        let healthy_until = 441 * 300;
+        let t1 = t0 + ms(3_000);
         let stall = run(&mut watch, t1, healthy_until, ms(10), 441 * 15, 1_000)
             .expect("a 15x race must trip");
         assert!(stall.over <= ms(100), "took {:?}", stall.over);
@@ -1908,6 +1993,92 @@ mod clock_watch_tests {
             .observe(t0 + ms(1), 30 * RATE as u64)
             .expect("thirty seconds in a millisecond");
         assert_eq!(stall.last_good_frames, 0);
+    }
+
+    /// Issue #22, in the reporter's numbers: moOde with CamillaDSP on, a
+    /// 125 ms ring. The prime reads as played at once, then the `cdsp` plugin
+    /// feeds CamillaDSP's empty chunks at twice real time — "1.4 s in 705 ms" —
+    /// until they are full, and plays at its rate from there.
+    #[test]
+    fn a_chain_filling_behind_the_delay_after_a_start_is_not_a_stall() {
+        let mut watch = ClockWatch::new(RATE, 1.0, RING);
+        let t0 = Instant::now();
+        let ring = RING as u64;
+        assert_eq!(watch.observe(t0, 0), None);
+        assert_eq!(watch.observe(t0 + ms(1), ring), None);
+        // A second of fill, at twice real time: 2 s in 1 s, more than reported.
+        let filled = ring + 882 * 100;
+        assert_eq!(run(&mut watch, t0 + ms(1), ring, ms(10), 882, 100), None);
+        // Then the clock, for a minute.
+        let t1 = t0 + ms(1_001);
+        assert_eq!(run(&mut watch, t1, filled, ms(10), 441, 6_000), None);
+    }
+
+    /// A pause drops the PCM and the chain behind it drains, so the resume
+    /// fills it again — which is a fresh start, and must be told so.
+    #[test]
+    fn a_resume_fills_the_chain_again_and_is_not_a_stall_once_rearmed() {
+        let fill_after_resume = |rearm: bool| {
+            let mut watch = ClockWatch::new(RATE, 1.0, RING);
+            let t0 = Instant::now();
+            watch.observe(t0, 0);
+            // Started, filled (0.7 s at 2x), and played for ten seconds.
+            assert_eq!(run(&mut watch, t0, 0, ms(10), 882, 70), None);
+            let t1 = t0 + ms(700);
+            let played = 882 * 70 + 441 * 1_000;
+            assert_eq!(run(&mut watch, t1, 882 * 70, ms(10), 441, 1_000), None);
+            // Paused for five seconds: no readings. Then the resume.
+            if rearm {
+                watch.rearm();
+            }
+            let t2 = t1 + ms(15_000);
+            // 0.9 s of fill at 2x: past what the budget alone covers.
+            run(&mut watch, t2, played, ms(10), 882, 90)
+        };
+        assert_eq!(fill_after_resume(true), None);
+        assert!(
+            fill_after_resume(false).is_some(),
+            "the case does not exercise the reserve: a resume fill fits the burst alone"
+        );
+    }
+
+    /// What the reserve costs: a device dead from the start is caught after
+    /// the budget AND the reserve, and no later.
+    #[test]
+    fn a_device_dead_from_the_start_is_still_caught_after_the_reserve() {
+        let mut watch = ClockWatch::new(RATE, 1.0, RING);
+        let t0 = Instant::now();
+        watch.observe(t0, 0);
+        let stall = run(&mut watch, t0, 0, ms(10), 441 * 15, 1_000)
+            .expect("a 15x race from the start must trip");
+        assert_eq!(stall.last_good_frames, 0);
+        // The budget, the reserve, and the tolerance over the race: 2.5 s.
+        let bound = u64::from(RATE) * 5 / 2;
+        assert!(
+            stall.advanced_frames <= bound,
+            "{} frames went by, more than the budget and the reserve",
+            stall.advanced_frames
+        );
+        assert!(stall.over <= ms(500), "took {:?}", stall.over);
+    }
+
+    /// Paid from only within the window: a race that begins once the chain
+    /// has long been full is judged on the budget alone, from the first
+    /// reading past it.
+    #[test]
+    fn the_reserve_is_forfeit_once_its_window_has_closed() {
+        let mut watch = ClockWatch::new(RATE, 1.0, RING);
+        let t0 = Instant::now();
+        watch.observe(t0, 0);
+        assert_eq!(run(&mut watch, t0, 0, ms(10), 441, 300), None);
+        // Just past the budget, in one reading.
+        let over_budget = 2 * RING as u64 + u64::from(RATE) / 4 + 2_000;
+        assert!(
+            watch
+                .observe(t0 + ms(3_001), 441 * 300 + over_budget)
+                .is_some(),
+            "the reserve was still being paid from three seconds in"
+        );
     }
 
     /// The virtual DAC's faster clock is the clock it is judged against: its
@@ -2692,6 +2863,62 @@ mod engine_behaviour_tests {
             engine.device_failure()
         );
         assert_eq!(engine.device_failure(), None);
+        engine.stop();
+    }
+
+    /// Reported against 2.8.1 (issue #22): with CamillaDSP on in moOde, every
+    /// track played about two seconds, then the engine judged the DAC dead —
+    /// "it took 1.4 s in 705 ms" — and after the reopen did the same again, so
+    /// the player stopped.
+    ///
+    /// moOde routes `_audioout` through the `cdsp` plugin, whose delay counts
+    /// its own ring and a 2 KB pipe and not the chunks CamillaDSP holds behind
+    /// the pipe. A stream that has just started fills those, and the writer
+    /// sees that audio as played: a one-off jump of up to a second, which the
+    /// clock budget's half second (two 125 ms rings plus the burst) could not
+    /// cover. A pause empties the chain, so the resume fills it again.
+    ///
+    /// The contract: a healthy device with buffering its delay does not report
+    /// plays a track through a pause without being judged dead.
+    ///
+    /// Twice real time, and no faster: the stage is frames of audio while the
+    /// budget's burst is wall time, so every doubling of the clock buys the
+    /// burst another quarter second of audio. At 2x the budget is 0.75 s of
+    /// audio, and a 1 s stage — moOde's defaults hold about 0.65 s at 44.1 kHz
+    /// — is past it. The pause comes after the start-up fill's window has
+    /// closed, so the resume is paid for by the re-armed reserve or by nothing.
+    #[test]
+    fn a_dac_behind_camilladsp_is_not_judged_dead_when_its_chain_fills() {
+        const SPEED: f64 = 2.0;
+        let out =
+            Arc::new(VirtualAudioOut::new(RATE, CHANNELS, 125, SPEED).with_downstream_ms(1_000));
+        let mut engine = PlaybackEngine::new_alsa_direct(out.clone(), false);
+        engine.append(tone(4.0, 0.25), 0);
+
+        // Past the start-up window (2 s of device time), and the fill with it.
+        assert!(wait_for("the track to play past the fill", || {
+            engine.position_secs().is_some_and(|p| p >= 3) || engine.device_failure().is_some()
+        }));
+        assert_eq!(
+            engine.device_failure(),
+            None,
+            "the stream was judged dead while CamillaDSP's buffers filled"
+        );
+
+        // A pause empties the chain; the resume fills it again.
+        engine.pause();
+        std::thread::sleep(Duration::from_millis(50));
+        engine.play();
+        assert!(
+            wait_for("the track to finish", || engine.empty()
+                || engine.device_failure().is_some()),
+            "the track never finished"
+        );
+        assert_eq!(
+            engine.device_failure(),
+            None,
+            "the resume was judged dead while CamillaDSP's buffers refilled"
+        );
         engine.stop();
     }
 }
