@@ -25,10 +25,6 @@ rodio = { version = "0.22", default-features = false, features = ["playback", "f
 symphonia = { workspace = true }
 ebur128 = "0.1"
 
-# Only to read an audio_settings.db from before settings.toml, once. See
-# [features] below.
-rusqlite = { version = "0.31", features = ["bundled"], optional = true }
-
 # settings.toml: the [audio] section (qbz_models::settings_file)
 toml = "0.9"
 
@@ -80,8 +76,3 @@ workspace = true
 # a box without libjack that is a panic, not the `Err` the player's dispatch is
 # written to handle. Compiling the backend out removes the panic path entirely.
 jack = ["dep:jack"]
-
-# Read an `audio_settings.db` from before settings.toml, once, into it. On by
-# default through pibuz; the only reason this crate links SQLite. Drop it once
-# no install is left that has one.
-sqlite-migrate = ["dep:rusqlite"]
