@@ -3,6 +3,19 @@
 Notable changes per release. Versions are plain semver; releases are `vX.Y.Z`
 tags on `main`.
 
+## Unreleased
+
+### Removed
+
+- **SQLite is gone from the build, with the `sqlite-migrate` feature.** It
+  only read the `audio_settings.db` and `qconnect_settings.db` that pibuz
+  before 2.7.0 kept its settings in, once, into `settings.toml`. Any install
+  that has started 2.7.0 or later has already been migrated and is
+  unaffected. One upgrading straight from an older version starts from
+  default settings, as a new Connect device, and logs a warning naming the
+  old file, which it leaves where it is; to keep those settings, run any
+  2.7.0 to 2.9.x release once first.
+
 ## 2.9.0 — 2026-12-02
 
 ### Added

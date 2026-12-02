@@ -44,8 +44,8 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# The wide functions are SQL row builders and playback-engine constructors:
-# one parameter per column / per shared handle. Grouping them into structs
+# The wide functions are playback-engine constructors: one parameter per
+# shared handle. Grouping them into structs
 # would add a type per call site without making anything safer, and these
 # signatures are stable.
 too_many_arguments = "allow"
@@ -119,10 +119,6 @@ strip = "symbols"
 # list also held zbus, mpris-server and jiff, since removed from the build. Do
 # NOT add `aws-lc-sys`: every CDN byte is decrypted through it.
 #
-# The bundled SQLite, only there to read pre-settings.toml stores once (the
-# `sqlite-migrate` feature). Its C compile was 29 s of the build at -O3.
-[profile.release.package.libsqlite3-sys]
-opt-level = 1
 # mDNS responder for pairing, and the CLI's argument parser.
 [profile.release.package.mdns-sd]
 opt-level = 1

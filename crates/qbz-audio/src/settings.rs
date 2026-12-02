@@ -285,10 +285,9 @@ const AUTO: &str = "auto";
 
 impl AudioSettingsStore {
     /// The audio settings under `base_dir`. Creates nothing; the file appears
-    /// on the first write. Folds in an `audio_settings.db` from before
-    /// `settings.toml`, when there is one.
+    /// on the first write.
     pub fn new_at(base_dir: &Path) -> Result<Self, String> {
-        legacy::migrate(base_dir);
+        warn_about_sqlite_store(base_dir);
         Ok(Self {
             root: base_dir.to_path_buf(),
         })
@@ -485,152 +484,17 @@ fn to_section(sections: &mut Sections, settings: &AudioSettings) -> Result<(), S
     sections.set(SECTION, &table)
 }
 
-/// `audio_settings.db`, the store before `settings.toml`. Read once, by
-/// [`AudioSettingsStore::new_at`], then deleted.
-#[cfg(feature = "sqlite-migrate")]
-mod legacy {
-    use super::*;
-    use rusqlite::types::Value;
-
-    const DB_NAME: &str = "audio_settings.db";
-
-    pub(super) fn migrate(root: &Path) {
-        settings_file::migrate_legacy(root, &root.join(DB_NAME), SECTION, |db, sections| {
-            to_section(sections, &read(db)?)
-        });
-    }
-
-    /// The one row, column by column by NAME, over the defaults: a database
-    /// last opened by an older version lacks the newer columns, and those
-    /// keep their defaults.
-    pub(super) fn read(db: &Path) -> Result<AudioSettings, String> {
-        // Read-write, not read-only: a read-only open cannot replay a WAL that a
-        // crashed writer left behind, and the file is deleted right after.
-        let conn = rusqlite::Connection::open(db).map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT * FROM audio_settings WHERE id = 1")
-            .map_err(|e| e.to_string())?;
-        let names: Vec<String> = stmt.column_names().iter().map(|n| n.to_string()).collect();
-        let row: Vec<(String, Value)> = stmt
-            .query_row([], |row| {
-                names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| Ok((n.clone(), row.get::<_, Value>(i)?)))
-                    .collect()
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut s = AudioSettings::default();
-        for (name, value) in row {
-            apply(&mut s, &name, value);
-        }
-        Ok(s)
-    }
-
-    fn apply(s: &mut AudioSettings, name: &str, value: Value) {
-        let int = || match &value {
-            Value::Integer(i) => Some(*i),
-            _ => None,
-        };
-        let text = || match &value {
-            Value::Text(t) => Some(t.clone()),
-            _ => None,
-        };
-        let flag = |field: &mut bool| {
-            if let Some(i) = int() {
-                *field = i != 0;
-            }
-        };
-        match name {
-            "output_device" => s.output_device = text(),
-            "exclusive_mode" => flag(&mut s.exclusive_mode),
-            "dac_passthrough" => flag(&mut s.dac_passthrough),
-            // NULL is "auto" for both, and stays None.
-            "backend_type" => {
-                s.backend_type = text().and_then(|j| serde_json::from_str(&j).ok());
-            }
-            "alsa_plugin" => s.alsa_plugin = text().and_then(|j| serde_json::from_str(&j).ok()),
-            "alsa_hardware_volume" => flag(&mut s.alsa_hardware_volume),
-            "alsa_mixer_device" => s.alsa_mixer_device = text().unwrap_or_default(),
-            "stream_first_track" => flag(&mut s.stream_first_track),
-            "stream_buffer_seconds" => {
-                if let Some(i) = int() {
-                    s.stream_buffer_seconds = i as u8;
-                }
-            }
-            "stream_window_seconds" => {
-                if let Some(i) = int() {
-                    s.stream_window_seconds = i as u8;
-                }
-            }
-            "streaming_only" => flag(&mut s.streaming_only),
-            "memory_cache_mb" => {
-                if let Some(i) = int() {
-                    s.memory_cache_mb = i as u16;
-                }
-            }
-            "volume_curve" => {
-                if let Some(t) = text().filter(|t| !t.is_empty()) {
-                    s.volume_curve = t;
-                }
-            }
-            "alsa_buffer_ms" => {
-                if let Some(i) = int() {
-                    s.alsa_buffer_ms = i as u16;
-                }
-            }
-            "dac_keepalive_ms" => {
-                if let Some(i) = int() {
-                    s.dac_keepalive_ms = i as u16;
-                }
-            }
-            "pcm_ring_ms" => {
-                if let Some(i) = int() {
-                    s.pcm_ring_ms = i as u32;
-                }
-            }
-            "writer_rt_priority" => {
-                if let Some(i) = int() {
-                    s.writer_rt_priority = i as u8;
-                }
-            }
-            "cache_to_disk" => flag(&mut s.cache_to_disk),
-            "disk_cache_mb" => {
-                if let Some(i) = int() {
-                    s.disk_cache_mb = i as u16;
-                }
-            }
-            "normalization_enabled" => flag(&mut s.normalization_enabled),
-            "normalization_target_lufs" => match value {
-                Value::Real(r) => s.normalization_target_lufs = r as f32,
-                Value::Integer(i) => s.normalization_target_lufs = i as f32,
-                _ => {}
-            },
-            "gapless_enabled" => flag(&mut s.gapless_enabled),
-            "pw_force_bitperfect" => flag(&mut s.pw_force_bitperfect),
-            "skip_sink_switch" => flag(&mut s.skip_sink_switch),
-            _ => {}
-        }
-    }
-}
-
-/// Without the `sqlite-migrate` feature an old `audio_settings.db` cannot be
-/// read. Say so rather than silently starting from defaults, and leave the
-/// file for a build that can.
-#[cfg(not(feature = "sqlite-migrate"))]
-mod legacy {
-    use std::path::Path;
-
-    pub(super) fn migrate(root: &Path) {
-        let db = root.join("audio_settings.db");
-        if db.exists() && !qbz_models::settings_file::has_section(root, super::SECTION) {
-            log::warn!(
-                "[settings] {} is from an older pibuz and this build cannot read it \
-                 (built without sqlite-migrate); audio settings are at their defaults",
-                db.display()
-            );
-        }
+/// `audio_settings.db`, the SQLite store before `settings.toml`. 2.7.0 to 2.9.x
+/// folded it in and deleted it; this version cannot read it. Say so rather
+/// than silently starting from defaults, and leave the file alone.
+fn warn_about_sqlite_store(root: &Path) {
+    let db = root.join("audio_settings.db");
+    if db.exists() && !settings_file::has_section(root, SECTION) {
+        log::warn!(
+            "[settings] {} is from a pibuz older than 2.7.0, which this version \
+             cannot read; audio settings are at their defaults",
+            db.display()
+        );
     }
 }
 
@@ -760,101 +624,6 @@ mod tests {
         let settings = reopened.get_settings().expect("get settings");
 
         assert!(settings.skip_sink_switch);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// An `audio_settings.db` as an older pibuz left it: only some of the
-    /// columns later versions added, in WAL mode.
-    #[cfg(feature = "sqlite-migrate")]
-    fn plant_legacy_db(dir: &Path, insert: &str) -> std::path::PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
-        let db = dir.join("audio_settings.db");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE audio_settings (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                output_device TEXT,
-                exclusive_mode INTEGER NOT NULL DEFAULT 0,
-                dac_passthrough INTEGER NOT NULL DEFAULT 0,
-                preferred_sample_rate INTEGER,
-                backend_type TEXT,
-                alsa_plugin TEXT,
-                alsa_hardware_volume INTEGER NOT NULL DEFAULT 0,
-                stream_first_track INTEGER NOT NULL DEFAULT 1,
-                stream_buffer_seconds INTEGER NOT NULL DEFAULT 2,
-                alsa_mixer_device TEXT DEFAULT '',
-                gapless_enabled INTEGER DEFAULT 1,
-                normalization_target_lufs REAL DEFAULT -14.0,
-                disk_cache_mb INTEGER DEFAULT 0
-             );
-             {insert}"
-        ))
-        .unwrap();
-        db
-    }
-
-    #[cfg(feature = "sqlite-migrate")]
-    #[test]
-    fn a_legacy_database_is_migrated_into_settings_toml_and_deleted() {
-        let dir = unique_test_dir("legacy-migrate");
-        let db = plant_legacy_db(
-            &dir,
-            "INSERT INTO audio_settings (id, output_device, backend_type, alsa_plugin,
-                alsa_hardware_volume, stream_buffer_seconds, alsa_mixer_device,
-                gapless_enabled, normalization_target_lufs, disk_cache_mb)
-             VALUES (1, '_audioout', '\"Alsa\"', '\"Hw\"', 1, 5, 'hw:0', 0, -18.0, 2000);",
-        );
-
-        let settings = AudioSettingsStore::new_at(&dir)
-            .unwrap()
-            .get_settings()
-            .unwrap();
-        assert_eq!(settings.output_device.as_deref(), Some("_audioout"));
-        assert_eq!(settings.backend_type, Some(AudioBackendType::Alsa));
-        assert_eq!(settings.alsa_plugin, Some(AlsaPlugin::Hw));
-        assert!(settings.alsa_hardware_volume);
-        assert_eq!(settings.stream_buffer_seconds, 5);
-        assert_eq!(settings.alsa_mixer_device, "hw:0");
-        assert!(!settings.gapless_enabled);
-        assert_eq!(settings.normalization_target_lufs, -18.0);
-        assert_eq!(settings.disk_cache_mb, 2000);
-        // Columns this database never had keep their defaults.
-        let defaults = AudioSettings::default();
-        assert_eq!(
-            settings.stream_window_seconds,
-            defaults.stream_window_seconds
-        );
-        assert_eq!(settings.writer_rt_priority, defaults.writer_rt_priority);
-        assert_eq!(settings.cache_to_disk, defaults.cache_to_disk);
-
-        for suffix in ["", "-wal", "-shm"] {
-            assert!(
-                !dir.join(format!("audio_settings.db{suffix}")).exists(),
-                "audio_settings.db{suffix} must be gone"
-            );
-        }
-        assert!(!db.exists());
-        // And it is now the file that answers.
-        let reopened = AudioSettingsStore::new_at(&dir).unwrap();
-        assert_eq!(reopened.get_settings().unwrap().disk_cache_mb, 2000);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(feature = "sqlite-migrate")]
-    #[test]
-    fn a_legacy_null_backend_and_plugin_stay_auto() {
-        // A NULL backend_type meant "Auto", and a fresh SQLite store left
-        // alsa_plugin NULL. Migrating must not turn either into the default.
-        let dir = unique_test_dir("legacy-auto");
-        plant_legacy_db(&dir, "INSERT INTO audio_settings (id) VALUES (1);");
-
-        let settings = AudioSettingsStore::new_at(&dir)
-            .unwrap()
-            .get_settings()
-            .unwrap();
-        assert_eq!(settings.backend_type, None);
-        assert_eq!(settings.alsa_plugin, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

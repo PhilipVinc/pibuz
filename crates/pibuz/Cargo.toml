@@ -48,16 +48,6 @@ tempfile = "3"
 [lints]
 workspace = true
 
-[features]
-default = ["sqlite-migrate"]
-# Read the SQLite settings stores an older pibuz left in the data root
-# (audio_settings.db, qconnect_settings.db) once, into settings.toml, then
-# delete them. Without it those files are ignored with a warning, and the
-# renderer starts from default settings as a new Connect device. This is the
-# only thing that still compiles SQLite into pibuz for settings; drop it once
-# no install is left that has one.
-sqlite-migrate = ["qbz-app/sqlite-migrate", "qbz-audio/sqlite-migrate"]
-
 # Debian packaging, read by `cargo deb -p pibuz`.
 #
 # moOde builds pibuz from source on the device (moode-player/pkgbuild), and
