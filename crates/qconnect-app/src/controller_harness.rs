@@ -80,6 +80,8 @@ pub(crate) enum EngineCall {
     Resume,
     Pause,
     Stop,
+    /// A stop that gives the output device back at once (issue #28).
+    StopAndRelease,
     Seek {
         position_secs: u64,
     },
@@ -474,6 +476,15 @@ impl QconnectRendererEngine for FakeEngine {
     fn pause(&self) -> Result<(), String> {
         self.record(EngineCall::Pause);
         self.player.lock().expect("fake player").playing = false;
+        Ok(())
+    }
+
+    fn stop_and_release_device(&self) -> Result<(), String> {
+        self.record(EngineCall::StopAndRelease);
+        let mut player = self.player.lock().expect("fake player");
+        player.playing = false;
+        player.loaded_audio = false;
+        player.position_ms = 0;
         Ok(())
     }
 
@@ -1288,6 +1299,19 @@ impl VirtualController {
                 vec![renderer_command(
                     RendererCommandType::SrvrRndrMuteVolume,
                     json!({ "value": muted }),
+                )]
+            })
+            .await;
+    }
+
+    /// Move playback off this device, the way the cloud tells a renderer it
+    /// is no longer the one playing: `SetActive(false)`.
+    pub(crate) async fn move_playback_elsewhere(&self) {
+        self.harness
+            .step("set inactive", |_| {
+                vec![renderer_command(
+                    RendererCommandType::SrvrRndrSetActive,
+                    json!({ "active": false }),
                 )]
             })
             .await;

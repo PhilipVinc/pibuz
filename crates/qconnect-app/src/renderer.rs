@@ -757,7 +757,9 @@ pub async fn apply_renderer_command(
                     // Recorded only on the branch that actually stands down, so
                     // the published role never contradicts the engine.
                     sync_state.lock().await.local_render_active = Some(false);
-                    engine.stop()?;
+                    // Releasing the device, not just stopping: nothing of ours
+                    // follows to reuse it (issue #28).
+                    engine.stop_and_release_device()?;
                 }
             }
         }
@@ -1587,6 +1589,7 @@ mod tests {
         resumes: u32,
         pauses: u32,
         stops: u32,
+        releases: u32,
         seeks: Vec<u64>,
         set_volumes: Vec<f32>,
         set_muteds: Vec<bool>,
@@ -1656,6 +1659,10 @@ mod tests {
         }
         fn stop(&self) -> Result<(), String> {
             self.calls().stops += 1;
+            Ok(())
+        }
+        fn stop_and_release_device(&self) -> Result<(), String> {
+            self.calls().releases += 1;
             Ok(())
         }
         fn seek(&self, position_secs: u64) -> Result<(), String> {
@@ -2269,6 +2276,48 @@ mod tests {
             "must wait for the session's own SetState instead of guessing"
         );
         assert_eq!(calls.stops, 0, "and must not stop anything either");
+    }
+
+    /// Standing down gives the device back at once (issue #28): the session
+    /// renders elsewhere, so no Play of ours follows to reuse it, and on moOde
+    /// the next player on the DAC fails while we hold it.
+    #[tokio::test]
+    async fn setactive_false_stops_and_releases_the_device() {
+        let engine = MockEngine::new();
+        let sync = sync();
+        apply_renderer_command(
+            &engine,
+            &sync,
+            &RendererCommand::SetActive { active: false },
+            &QConnectRendererState::default(),
+        )
+        .await
+        .unwrap();
+        {
+            let calls = engine.calls();
+            assert_eq!(calls.releases, 1);
+            assert_eq!(calls.stops, 0, "a plain stop keeps the device a while");
+        }
+        assert_eq!(sync.lock().await.local_render_active, Some(false));
+    }
+
+    /// The join replay's SetActive(false), right behind the load it follows,
+    /// is still ignored: releasing there would kill the track just started.
+    #[tokio::test]
+    async fn setactive_false_inside_the_load_window_releases_nothing() {
+        let engine = MockEngine::new();
+        let sync = sync();
+        sync.lock().await.last_load_attempt = Some((7, Instant::now()));
+        apply_renderer_command(
+            &engine,
+            &sync,
+            &RendererCommand::SetActive { active: false },
+            &QConnectRendererState::default(),
+        )
+        .await
+        .unwrap();
+        let calls = engine.calls();
+        assert_eq!((calls.releases, calls.stops), (0, 0));
     }
 
     /// The SetState that follows carries the real track and position, and that

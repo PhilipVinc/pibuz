@@ -581,6 +581,11 @@ impl QconnectRendererEngine for DaemonRendererEngine {
     fn stop(&self) -> Result<(), String> {
         self.core().stop().map_err(|err| err.to_string())
     }
+    fn stop_and_release_device(&self) -> Result<(), String> {
+        self.core()
+            .stop_and_release_device()
+            .map_err(|err| err.to_string())
+    }
     fn seek(&self, position_secs: u64) -> Result<(), String> {
         // tell the controller we are buffering, exactly as a load
         // does. A seek is not instant — Qobuz FLACs carry no SEEKTABLE, so

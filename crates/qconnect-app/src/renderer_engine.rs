@@ -35,6 +35,13 @@ pub trait QconnectRendererEngine: Send + Sync {
     fn resume(&self) -> Result<(), String>;
     fn pause(&self) -> Result<(), String>;
     fn stop(&self) -> Result<(), String>;
+    /// Stop, and give the output device back NOW: the session renders on
+    /// another device, so nothing of ours will reuse it, and another player
+    /// on this host may want it next (issue #28). A plain [`stop`] keeps the
+    /// device open a moment for the Play of a track change.
+    ///
+    /// [`stop`]: QconnectRendererEngine::stop
+    fn stop_and_release_device(&self) -> Result<(), String>;
     /// Seek in WHOLE SECONDS (matches `QbzCore::seek`).
     fn seek(&self, position_secs: u64) -> Result<(), String>;
     /// Volume as a 0.0–1.0 fraction (caller normalizes via `normalize_volume_to_fraction`).

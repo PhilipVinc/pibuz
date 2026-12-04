@@ -116,8 +116,12 @@ enum AudioCommand {
         /// was serving (see the handler).
         cached: Option<qbz_cache::CachedFile>,
     },
-    /// Stop playback
+    /// Stop playback. The device stays open for `PAUSE_SUSPEND_DELAY_MS`, so a
+    /// Play right behind it — a track change — reuses it without a click.
     Stop,
+    /// Stop playback and close the device NOW: playback has moved to another
+    /// device, and whatever plays next on this DAC is someone else (issue #28).
+    StopAndRelease,
     /// Set volume (0.0 - 1.0)
     SetVolume(f32),
     /// Seek to position in seconds
@@ -142,6 +146,7 @@ impl AudioCommand {
             AudioCommand::Pause => "Pause",
             AudioCommand::Resume { .. } => "Resume",
             AudioCommand::Stop => "Stop",
+            AudioCommand::StopAndRelease => "StopAndRelease",
             AudioCommand::SetVolume(_) => "SetVolume",
             AudioCommand::Seek(_) => "Seek",
             AudioCommand::ReinitDevice { .. } => "ReinitDevice",
@@ -4475,7 +4480,7 @@ impl Player {
                                 log::info!("Audio thread: resumed");
                             }
                         }
-                        AudioCommand::Stop => {
+                        stop @ (AudioCommand::Stop | AudioCommand::StopAndRelease) => {
                             if let Some(engine) = current_engine.take() {
                                 engine.stop();
                             }
@@ -4495,6 +4500,17 @@ impl Player {
                                 .playback_start_millis
                                 .store(0, Ordering::SeqCst);
                             thread_state.position_at_start.store(0, Ordering::SeqCst);
+                            if matches!(stop, AudioCommand::StopAndRelease) {
+                                // Playback went to another device: nothing of
+                                // ours follows to reuse the stream, and the
+                                // next player on this DAC fails while we hold
+                                // it (issue #28). `release_output` also resets
+                                // the PipeWire clock.
+                                release_output(current_engine, stream_opt);
+                                *pause_suspend_deadline = None;
+                                log::info!("Audio thread: stopped and released the device");
+                                return;
+                            }
                             // Defer dropping the stream so a Play immediately following Stop
                             // can reuse the open device. Tearing CoreAudio down between every
                             // track was producing the audible click on track change. The idle
@@ -7566,6 +7582,16 @@ impl Player {
             .map_err(|e| format!("Failed to send stop command: {}", e))
     }
 
+    /// Stop playback and close the output device at once, rather than after
+    /// the delay a plain [`Player::stop`] keeps it for. For when playback has
+    /// moved to another device and another player may want this DAC next.
+    pub fn stop_and_release_device(&self) -> Result<(), String> {
+        let _ = self.begin_play();
+        self.tx
+            .send(AudioCommand::StopAndRelease)
+            .map_err(|e| format!("Failed to send stop command: {}", e))
+    }
+
     /// Set volume (0.0 - 1.0)
     pub fn set_volume(&self, volume: f32) -> Result<(), String> {
         let clamped = volume.clamp(0.0, 1.0);
@@ -9262,5 +9288,75 @@ mod audio_thread_tests {
             1,
             "one death, one reopen"
         );
+    }
+
+    /// References to a `VirtualAudioOut` held by the test and the registry.
+    /// Any more means an open stream (and its engine) still holds it.
+    const CLOSED_REFS: usize = 2;
+
+    fn play_a(player: &Player) {
+        let state = &player.state;
+        player
+            .tx
+            .send(AudioCommand::Play {
+                audio: track(16_000),
+                track_id: A,
+                duration_secs: TRACK_SECS,
+                sample_rate: RATE,
+                channels: 2,
+                start_position_secs: 0,
+            })
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || state.is_playing()
+                && state.current_track_id() == A),
+            "track A never started"
+        );
+    }
+
+    /// When the session moves to another device, the DAC goes back at once
+    /// (issue #28). On moOde the next thing is another player opening the
+    /// same DAC, and MPD does not retry: a play inside the seconds a plain
+    /// Stop keeps the device fails with "Device or resource busy".
+    ///
+    /// A plain Stop must still keep it. A track change is a Stop then a Play,
+    /// and reusing the open device is what removed the click between tracks.
+    #[test]
+    fn stop_and_release_gives_the_device_back_at_once_where_stop_keeps_it() {
+        let out = Arc::new(VirtualAudioOut::new(RATE, 2, 200, SPEED));
+        let (player, _) = player_on(out.clone());
+        let state = player.state.clone();
+
+        play_a(&player);
+        assert!(
+            Arc::strong_count(&out) > CLOSED_REFS,
+            "playing holds the device"
+        );
+        player.tx.send(AudioCommand::Stop).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            Arc::strong_count(&out) > CLOSED_REFS,
+            "a plain Stop must keep the device for a Play that follows it"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || Arc::strong_count(&out)
+                == CLOSED_REFS),
+            "and give it back once the suspend delay has passed"
+        );
+
+        play_a(&player);
+        player.tx.send(AudioCommand::StopAndRelease).unwrap();
+        // Well inside the 200 ms the suspend delay is under test.
+        assert!(
+            wait_until(Duration::from_millis(150), || Arc::strong_count(&out)
+                == CLOSED_REFS),
+            "StopAndRelease must close the device at once, not after the suspend delay"
+        );
+        assert!(!state.is_playing());
+        assert!(!state.has_loaded_audio());
+
+        // And the next session opens it again.
+        play_a(&player);
+        assert!(Arc::strong_count(&out) > CLOSED_REFS);
     }
 }

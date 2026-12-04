@@ -24,6 +24,15 @@ tags on `main`.
   if `audio.backend alsa` were set, and `/api/status` reports `alsa` for it.
   A backend you chose yourself is left alone.
 
+### Changed
+
+- **The audio device is released at once when the Qobuz app moves playback
+  to another device** (issue #28). pibuz used to stop at once but keep the
+  device open for two more seconds, and on moOde a source started on the
+  same DAC in that window (MPD, which does not retry) failed with "Device or
+  resource busy". A pause, and the stop inside a track change, still keep
+  the device for a moment, so the next Play reuses it without a click.
+
 ### Removed
 
 - **SQLite is gone from the build, with the `sqlite-migrate` feature.** It

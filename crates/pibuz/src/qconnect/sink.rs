@@ -379,7 +379,9 @@ impl DaemonEventSink {
             "[QConnect] Stopping local playback because active renderer is a peer (track_id={})",
             playback_state.track_id
         );
-        if let Err(err) = self.engine.stop() {
+        // And give the DAC back now: the next thing on it is another player
+        // (on moOde, MPD, which fails rather than retries while we hold it).
+        if let Err(err) = self.engine.stop_and_release_device() {
             log::warn!("[QConnect] Failed to stop local playback after renderer handoff: {err}");
         }
     }

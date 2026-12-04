@@ -479,6 +479,14 @@ impl<A: FrontendAdapter + Send + Sync + 'static> QbzCore<A> {
         self.player.stop().map_err(CoreError::Playback)
     }
 
+    /// Stop playback and close the output device at once. See
+    /// [`qbz_player::Player::stop_and_release_device`].
+    pub fn stop_and_release_device(&self) -> Result<(), CoreError> {
+        self.player
+            .stop_and_release_device()
+            .map_err(CoreError::Playback)
+    }
+
     /// Seek to position in seconds
     pub fn seek(&self, position: u64) -> Result<(), CoreError> {
         self.player.seek(position).map_err(CoreError::Playback)

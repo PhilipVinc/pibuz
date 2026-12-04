@@ -2143,3 +2143,33 @@ async fn the_first_skip_after_the_app_joins_plays_the_track_it_names() {
     assert_eq!(harness.view().transport, Transport::Playing);
     harness.assert_invariants();
 }
+
+/// Moving playback off this device gives the audio device back at once
+/// (issue #28), and only then: a pause, or the stop inside a track change,
+/// keep it so the next Play reuses it.
+///
+/// On moOde the next thing on the DAC is another player. MPD does not retry,
+/// and a play inside the seconds a plain stop keeps the device failed with
+/// "Device or resource busy", three times out of three.
+#[tokio::test]
+async fn moving_playback_elsewhere_releases_the_device() {
+    let harness = ControllerHarness::new().await;
+    harness.become_active_renderer().await;
+    harness.controller().push_queue_and_play(&TRACKS, 0).await;
+    harness.advance_playback(20_000);
+    harness.report_tick().await;
+    harness.let_the_load_windows_expire();
+
+    let before = harness.engine_calls().len();
+    harness.controller().move_playback_elsewhere().await;
+
+    let after: Vec<_> = harness.engine_calls().into_iter().skip(before).collect();
+    assert_eq!(
+        after,
+        vec![EngineCall::StopAndRelease],
+        "standing down must stop AND release, nothing else; timeline:\n{}",
+        harness.rendered_timeline()
+    );
+    assert!(!harness.engine().snapshot().is_playing);
+    harness.assert_invariants();
+}
