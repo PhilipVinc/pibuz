@@ -1795,9 +1795,7 @@ impl AlsaDirectStream {
     /// Check if device is a bit-perfect hardware device
     /// Includes: hw:X,Y, plughw:X,Y, and front:CARD=X,DEV=Y
     pub(crate) fn is_hw_device(device_id: &str) -> bool {
-        device_id.starts_with("hw:")
-            || device_id.starts_with("plughw:")
-            || device_id.starts_with("front:CARD=")
+        crate::device_filter::is_alsa_card_id(device_id)
     }
 
     /// Whether the PCM direct path may open `device_id` by name.

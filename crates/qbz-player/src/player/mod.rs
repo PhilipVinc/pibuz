@@ -1831,7 +1831,7 @@ fn evaluate_stream_recreate(
 
     let using_alsa_direct = settings_guard
         .as_ref()
-        .and_then(|s| s.backend_type)
+        .and_then(|s| s.effective_backend())
         .map(|b| b == AudioBackendType::Alsa)
         .unwrap_or(false);
 
@@ -1929,9 +1929,19 @@ fn try_init_stream_with_backend(
     // fall through to the legacy CPAL path, which forced the track rate onto the
     // shared default device: that froze the seekbar with no audio AND left a
     // process-wide stuck audio handle that survived Reset (#470).
+    //
+    // `effective_backend`, not `backend_type`: an ALSA card id under System is
+    // opened by ALSA (issue #29).
     let backend_type = audio_settings
-        .backend_type
+        .effective_backend()
         .unwrap_or(qbz_audio::AudioBackendType::SystemDefault);
+    if audio_settings.backend_type != Some(backend_type) {
+        log::info!(
+            "{:?} is an ALSA card id: opening it with the ALSA backend, not {:?}",
+            audio_settings.output_device,
+            audio_settings.backend_type,
+        );
+    }
 
     log::info!(
         "Using backend system: {:?} (device: {:?}, plugin: {:?})",
@@ -2718,7 +2728,7 @@ impl Player {
              -> Option<StreamType> {
                 // Try backend system if configured
                 if let Ok(settings) = thread_settings.lock() {
-                    if settings.backend_type.is_some() || cfg!(target_os = "macos") {
+                    if settings.effective_backend().is_some() || cfg!(target_os = "macos") {
                         // Use provided sample rate/channels to maintain DAC passthrough
                         log::info!(
                             "Initializing backend system with {}Hz/{}ch",

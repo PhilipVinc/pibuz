@@ -15,6 +15,14 @@ tags on `main`.
   skip that names no position also no longer leaves the previous track's
   time behind, which the play the app sends after it could seek the new
   track to.
+- **An `aplay -l`/`aplay -L` card such as `hw:Headphones` plays through ALSA
+  even when the backend is left at "System"** (issue #29). The System backend
+  looks a device up by its display name, so it could never find one named by
+  its ALSA id: every track fell back to an older output path, and playback
+  cut out while the app showed it playing. A `hw:`, `plughw:` or
+  `front:CARD=` device under "System" is now opened by the ALSA backend, as
+  if `audio.backend alsa` were set, and `/api/status` reports `alsa` for it.
+  A backend you chose yourself is left alone.
 
 ### Removed
 

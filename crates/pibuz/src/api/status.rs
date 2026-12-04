@@ -249,12 +249,12 @@ fn assemble_live(state: &super::ApiState) -> StatusDoc {
     //    device counts as present: CPAL enumerates DESCRIPTIONS ("HiFiBerry DAC+
     //    ..."), never `hw:CARD=...` ids, so a playing direct-hw stream would
     //    otherwise report `not present` (false negative).
+    //    The backend is the one that opens the device, which for an ALSA card
+    //    id under "System" is ALSA (issue #29), so its presence is ALSA's too.
     let settings = state.audio.get_settings().ok();
-    let backend = settings
-        .as_ref()
-        .and_then(|s| backend_label(s.backend_type));
+    let configured_backend = settings.as_ref().and_then(|s| s.effective_backend());
+    let backend = backend_label(configured_backend);
     let configured_device = settings.as_ref().and_then(|s| s.output_device.clone());
-    let configured_backend = settings.as_ref().and_then(|s| s.backend_type);
     let device_present = match &configured_device {
         None => true, // system default is always "present"
         Some(dev) => device_open || device_is_present(state, configured_backend, dev),

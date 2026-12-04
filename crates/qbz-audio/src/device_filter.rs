@@ -200,6 +200,16 @@ pub(crate) const GENERIC_ALSA_ALIASES: &[&str] = &[
     "vdownmix",
 ];
 
+/// True for an ALSA id that names a sound card directly: `hw:`, `plughw:`, or
+/// `front:CARD=`. These are what the direct path opens bit-perfect, and no
+/// other backend can open them by that name.
+///
+/// Not cfg-gated, unlike `AlsaDirectStream::is_hw_device` (which is this on
+/// Linux), so the backend rule built on it is testable everywhere.
+pub(crate) fn is_alsa_card_id(id: &str) -> bool {
+    id.starts_with("hw:") || id.starts_with("plughw:") || id.starts_with("front:CARD=")
+}
+
 /// True for a PCM id that names a definition in the ALSA config tree —
 /// moOde's `_audioout` and `peppy`, a CamillaDSP or equalizer chain, anything
 /// a distro drops into `/etc/alsa/conf.d`.

@@ -187,6 +187,46 @@ pub struct AudioSettings {
     pub skip_sink_switch: bool,
 }
 
+impl AudioSettings {
+    /// The backend that will actually open [`Self::output_device`].
+    ///
+    /// Read this, never `backend_type`, anywhere the answer decides how the
+    /// device is opened. They differ in one case: an ALSA card id (`hw:`,
+    /// `plughw:`, `front:CARD=`) under the "System" backend, or none, on
+    /// Linux, which is ALSA. The System backend looks a device up by cpal's
+    /// display label and cannot find a card by its PCM id, so that pair never
+    /// opened through it: every track went to the legacy fallback, and
+    /// playback cut out (issue #29). `audio.device` points users at
+    /// `aplay -L`, whose names are exactly these, and a fresh install's
+    /// backend is System, so it is the pair a user setting a device gets.
+    ///
+    /// A backend chosen on purpose is kept, and so is every other kind of
+    /// device id: none is a card.
+    pub fn effective_backend(&self) -> Option<AudioBackendType> {
+        resolve_backend(
+            self.backend_type,
+            self.output_device.as_deref(),
+            cfg!(target_os = "linux"),
+        )
+    }
+}
+
+/// [`AudioSettings::effective_backend`], with the host's having ALSA as an
+/// argument so the rule is testable on every host.
+fn resolve_backend(
+    configured: Option<AudioBackendType>,
+    device: Option<&str>,
+    alsa_host: bool,
+) -> Option<AudioBackendType> {
+    let names_a_card = alsa_host && device.is_some_and(crate::device_filter::is_alsa_card_id);
+    match configured {
+        None | Some(AudioBackendType::SystemDefault) if names_a_card => {
+            Some(AudioBackendType::Alsa)
+        }
+        other => other,
+    }
+}
+
 /// Caching to disk is the default: it is what makes gapless work on the small
 /// players that are most of the fleet.
 fn default_cache_to_disk() -> bool {
@@ -525,6 +565,74 @@ mod tests {
         assert_eq!(settings.alsa_plugin, Some(AlsaPlugin::Hw));
         assert!(settings.gapless_enabled);
         assert!(!settings.skip_sink_switch);
+    }
+
+    /// Issue #29: `audio.device hw:Headphones` on an install whose backend is
+    /// the default "System". That backend finds a device by cpal's display
+    /// label ("bcm2835 Headphones, ...") and can never match a PCM id, so
+    /// every open failed over to the legacy path and playback cut out on a
+    /// Pi 3B+. A card id is something only the ALSA backend opens.
+    #[test]
+    fn a_card_id_under_the_system_backend_is_opened_by_alsa() {
+        for device in [
+            "hw:Headphones",
+            "hw:CARD=Headphones,DEV=0",
+            "hw:1,0",
+            "plughw:1,0",
+            "front:CARD=Headphones,DEV=0",
+        ] {
+            for configured in [None, Some(AudioBackendType::SystemDefault)] {
+                assert_eq!(
+                    resolve_backend(configured, Some(device), true),
+                    Some(AudioBackendType::Alsa),
+                    "{configured:?} + {device}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_backend_chosen_on_purpose_is_kept() {
+        for backend in [
+            AudioBackendType::Alsa,
+            AudioBackendType::PipeWire,
+            AudioBackendType::Pulse,
+            AudioBackendType::Jack,
+        ] {
+            assert_eq!(
+                resolve_backend(Some(backend), Some("hw:Headphones"), true),
+                Some(backend)
+            );
+        }
+    }
+
+    /// Only card ids move. A display label, a sound-server alias and a named
+    /// config PCM stay where they are: the System backend and the legacy path
+    /// already have an answer for each, and none is a card.
+    #[test]
+    fn devices_that_are_not_card_ids_keep_the_system_backend() {
+        let system = Some(AudioBackendType::SystemDefault);
+        for device in [
+            None,
+            Some("default"),
+            Some("pipewire"),
+            Some("bcm2835 Headphones, bcm2835 Headphones"),
+            Some("_audioout"),
+            Some("sysdefault:CARD=Headphones"),
+        ] {
+            assert_eq!(resolve_backend(system, device, true), system, "{device:?}");
+        }
+        assert_eq!(resolve_backend(None, None, true), None);
+    }
+
+    /// There is no ALSA off Linux: a CoreAudio name is never promoted.
+    #[test]
+    fn nothing_is_promoted_off_linux() {
+        let system = Some(AudioBackendType::SystemDefault);
+        assert_eq!(
+            resolve_backend(system, Some("hw:Headphones"), false),
+            system
+        );
     }
 
     #[test]
