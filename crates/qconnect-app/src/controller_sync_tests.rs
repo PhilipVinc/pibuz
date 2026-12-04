@@ -2059,3 +2059,87 @@ async fn clearing_the_queue_while_paused_leaves_nothing_to_push_back() {
     );
     harness.assert_invariants();
 }
+
+/// The first "next" after the Qobuz app joins a session this renderer is
+/// already playing must play the track it names (issue #27).
+///
+/// The app opens with a SetState whose `playing_state` is 0 — UNKNOWN: it has
+/// not seen a state yet. That frame changes nothing in the player, but it went
+/// into the cached renderer state, and a skip that states no playing state of
+/// its own resolves against that cache. Resolved to UNKNOWN, the skip moved the
+/// queue cursor and loaded nothing; the cloud's state-only play that follows
+/// then resumed the OLD track, and the app snapped back to it. The second
+/// "next" worked, because that play had overwritten the cached 0.
+///
+/// With the skip loading, the play behind it is the next trap: the skip states
+/// no position, so the cached one was still the OUTGOING track's, and once the
+/// new track was audible that play seeked it there.
+#[tokio::test]
+async fn the_first_skip_after_the_app_joins_plays_the_track_it_names() {
+    let harness = ControllerHarness::new().await;
+    harness.become_active_renderer().await;
+    let items = harness.controller().push_queue(&TRACKS, 1).await;
+    harness.controller().tap_track(&items, 1).await;
+    harness.advance_playback(7_900);
+    harness.report_tick().await;
+    harness.let_the_load_windows_expire();
+
+    harness
+        .controller()
+        .joins_without_knowing_the_state(&items[1])
+        .await;
+    harness.advance_playback(9_000);
+    harness.report_tick().await;
+    harness.let_the_load_windows_expire();
+
+    // The new track opens fast — it was prefetched — so the audio thread
+    // has adopted it by the time the cloud's state-only play follows.
+    harness.make_the_audio_thread_lag();
+    let before = harness.engine_calls().len();
+    harness
+        .controller()
+        .tap_next_without_a_playing_state(&items[2], None)
+        .await;
+    harness.audio_thread_catches_up();
+    harness.controller().tap_play().await;
+
+    let streams: Vec<_> = harness
+        .engine_calls()
+        .into_iter()
+        .skip(before)
+        .filter_map(|call| match call {
+            EngineCall::StartStream { track_id, .. } => Some(track_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        streams,
+        vec![TRACKS[2]],
+        "the skip must open exactly one stream, for the track it named; timeline:\n{}",
+        harness.rendered_timeline()
+    );
+    assert!(
+        !harness
+            .engine_calls()
+            .into_iter()
+            .skip(before)
+            .any(|call| matches!(call, EngineCall::Seek { .. })),
+        "the play behind the skip must not seek the new track to where the old one was; timeline:\n{}",
+        harness.rendered_timeline()
+    );
+    harness.report_tick().await;
+    assert_eq!(harness.engine().snapshot().track_id, TRACKS[2]);
+    assert!(
+        harness.engine().snapshot().position < 2,
+        "the new track starts at the top"
+    );
+    assert_eq!(harness.player_queue().1, Some(TRACKS[2]));
+    assert_eq!(
+        harness.view().track_id,
+        Some(items[2].queue_item_id),
+        "the screen must stay on the track skipped to; timeline:\n{}",
+        harness.rendered_timeline()
+    );
+    assert_eq!(harness.view().transport, Transport::Playing);
+    harness.assert_invariants();
+}

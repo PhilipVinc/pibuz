@@ -5,6 +5,17 @@ tags on `main`.
 
 ## Unreleased
 
+### Fixed
+
+- **The first "next" after the Qobuz app joins a playing session plays the
+  track it names** (issue #27). The app opens with a "state unknown" that
+  pibuz kept as the session's state, so a skip that stated no state of its
+  own only moved the queue cursor, and the old track played on. The answer to
+  the join no longer tells the app "unknown" while pibuz plays, either. A
+  skip that names no position also no longer leaves the previous track's
+  time behind, which the play the app sends after it could seek the new
+  track to.
+
 ### Removed
 
 - **SQLite is gone from the build, with the `sqlite-migrate` feature.** It

@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::QueueItem;
 
+/// The wire's `playing_state` for "I do not know". The other states are the
+/// app layer's business; this one the reducer must recognise to not cache it.
+const PLAYING_STATE_UNKNOWN: i32 = 0;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct QConnectRendererState {
     pub active: Option<bool>,
@@ -71,11 +75,32 @@ pub fn apply_renderer_command(
             // Server pause/resume commands send None for position and tracks,
             // but the renderer should retain the last known values so that
             // subsequent renderer reports include them correctly.
-            if playing_state.is_some() {
+            //
+            // UNKNOWN is not a value either. It is what a controller that has
+            // just joined says before it has seen a state (issue #27), and it
+            // instructs nothing. Cached, it outlived its frame: a skip that
+            // states no playing state resolved to it and loaded nothing, and
+            // the answer to the join told the cloud UNKNOWN while we played.
+            if playing_state.is_some_and(|state| state != PLAYING_STATE_UNKNOWN) {
                 state.playing_state = *playing_state;
             }
             if current_position_ms.is_some() {
                 state.current_position_ms = *current_position_ms;
+            } else if let Some(track) = current_track {
+                // A different track named without a position starts from the
+                // top. Keeping the cached position would leave the OUTGOING
+                // track's time on the new one: the answer to the skip showed
+                // it on the controller, and the state-only play the cloud
+                // sends behind the skip read it back as a seek (issue #27).
+                // The same track re-named — a queue item id refresh — keeps
+                // its place.
+                let same_track = state
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|cached| cached.track_id == track.track_id);
+                if !same_track {
+                    state.current_position_ms = Some(0);
+                }
             }
             if current_track.is_some() {
                 state.current_track = current_track.clone();
@@ -204,5 +229,67 @@ mod tests {
         assert_eq!(state.playing_state, Some(3)); // updated
         assert_eq!(state.current_position_ms, Some(30_000)); // retained
         assert_eq!(state.current_track, Some(current_track)); // retained
+    }
+
+    fn item(track_id: u64, queue_item_id: u64) -> QueueItem {
+        QueueItem {
+            track_context_uuid: "ctx-a".to_string(),
+            track_id,
+            queue_item_id,
+        }
+    }
+
+    fn set_state(
+        playing_state: Option<i32>,
+        current_position_ms: Option<u64>,
+        current_track: Option<QueueItem>,
+    ) -> RendererCommand {
+        RendererCommand::SetState {
+            playing_state,
+            current_position_ms,
+            current_track,
+            next_track: None,
+        }
+    }
+
+    /// A joining controller's UNKNOWN keeps the state it last knew (issue #27).
+    #[test]
+    fn an_unknown_playing_state_does_not_overwrite_a_known_one() {
+        let mut state = QConnectRendererState {
+            playing_state: Some(2),
+            ..Default::default()
+        };
+        apply_renderer_command(
+            &mut state,
+            &set_state(Some(0), Some(0), Some(item(11, 0))),
+            1,
+        );
+        assert_eq!(state.playing_state, Some(2));
+        assert_eq!(
+            state.current_track,
+            Some(item(11, 0)),
+            "the rest still lands"
+        );
+    }
+
+    /// A skip that states no position starts the new track at 0; a re-named
+    /// track keeps its place (issue #27).
+    #[test]
+    fn a_new_track_without_a_position_resets_the_position() {
+        let mut state = QConnectRendererState {
+            current_position_ms: Some(16_000),
+            current_track: Some(item(11, 1)),
+            ..Default::default()
+        };
+        apply_renderer_command(&mut state, &set_state(None, None, Some(item(11, 4))), 1);
+        assert_eq!(
+            state.current_position_ms,
+            Some(16_000),
+            "same track, new item id"
+        );
+
+        apply_renderer_command(&mut state, &set_state(None, None, Some(item(12, 2))), 2);
+        assert_eq!(state.current_position_ms, Some(0));
+        assert_eq!(state.current_track, Some(item(12, 2)));
     }
 }

@@ -341,7 +341,13 @@ pub async fn apply_renderer_command(
             next_track,
             ..
         } => {
-            let resolved_playing_state = renderer_state.playing_state.or(*playing_state);
+            // The frame's own state first: the reducer has already folded a
+            // known one into `renderer_state`, so the two agree, except for an
+            // explicit UNKNOWN, which the reducer does not cache (issue #27).
+            // That frame must stay the no-op it says it is — resolved to the
+            // cached PLAYING instead, a joining app naming the head of the
+            // queue would load that track over the one playing.
+            let resolved_playing_state = (*playing_state).or(renderer_state.playing_state);
             // Position this command started a fresh stream at, if it did. The
             // protected streaming path already begins playback there (it waits
             // for the buffer and pre-skips), so the seek block below must not

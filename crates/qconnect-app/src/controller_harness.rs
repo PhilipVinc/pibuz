@@ -1158,6 +1158,53 @@ impl VirtualController {
             .await;
     }
 
+    /// The Qobuz app joins a session this renderer is already playing.
+    ///
+    /// Its first word to us is a SetState with `playing_state: 0` — UNKNOWN,
+    /// the app has not seen a state yet — at position 0, naming a queue item.
+    /// Captured from the wire in issue #27.
+    pub(crate) async fn joins_without_knowing_the_state(&self, item: &QueueItem) {
+        let item = item.clone();
+        self.harness
+            .step(&format!("app joins naming {}", item.track_id), |_| {
+                vec![renderer_command(
+                    RendererCommandType::SrvrRndrSetState,
+                    json!({
+                        "playing_state": 0,
+                        "current_position": 0,
+                        "current_track": queue_item_json(&item),
+                    }),
+                )]
+            })
+            .await;
+    }
+
+    /// Tap next, in the shape that states NO playing state: the track and its
+    /// successor, nothing else. This is what the app sends for a skip while
+    /// it believes the renderer is playing (issue #27).
+    pub(crate) async fn tap_next_without_a_playing_state(
+        &self,
+        item: &QueueItem,
+        next: Option<&QueueItem>,
+    ) {
+        let item = item.clone();
+        let next = next.cloned();
+        self.harness
+            .step(
+                &format!("tap next (no playing state) -> {}", item.track_id),
+                |_| {
+                    vec![renderer_command(
+                        RendererCommandType::SrvrRndrSetState,
+                        json!({
+                            "current_track": queue_item_json(&item),
+                            "next_track": next.as_ref().map(queue_item_json),
+                        }),
+                    )]
+                },
+            )
+            .await;
+    }
+
     /// The cloud re-emits a SetState for the track already playing.
     ///
     /// It does this routinely when only secondary fields change — a next_track
