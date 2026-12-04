@@ -23,6 +23,28 @@ tags on `main`.
   `front:CARD=` device under "System" is now opened by the ALSA backend, as
   if `audio.backend alsa` were set, and `/api/status` reports `alsa` for it.
   A backend you chose yourself is left alone.
+- **Hi-Res tracks on a card without their rate play, resampled by ALSA.** A
+  raw card asked for a rate it does not have (the Raspberry Pi's headphone
+  jack stops at 48 kHz) used to be handed to an older output path "to
+  resample", which could not find the card and played on the default device
+  instead. It now goes to `plughw:`, ALSA's own converter in front of the
+  same card, as a format the card lacks already did.
+- **A device named by its ALSA id is found wherever pibuz looks for it.**
+  Every lookup outside the ALSA backend's direct path compared the setting
+  with the device's display name, which is never an ALSA id. The ALSA
+  backend's own fallbacks now find `hw:CARD=X,DEV=0` and the like, `hw:X` and
+  `hw:N,M` find the same card as its `CARD=`/`DEV=` spelling, and a device
+  picked from the System backend's list is no longer refused as an "ALSA
+  plugin PCM" on Linux.
+- **`/api/status` no longer reports `device_present: false` for a card named
+  `hw:CARD=X,DEV=0`, `plughw:CARD=X` or `hw:X`** while it is not open. Only
+  `hw:N,M` with a card number was understood.
+- **pibuz no longer plays on another output when it cannot open the one you
+  named.** When the configured device could not be found, or would not open,
+  the fallback path played the track on the system default — HDMI on a Pi —
+  while the app showed it playing. It now fails the play and says why, as it
+  already did for a busy device. With no device configured, the default is
+  still what plays.
 
 ### Changed
 

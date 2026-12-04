@@ -414,30 +414,20 @@ fn raw_open_ids(device_id: &str) -> Option<(String, String)> {
 /// renamed, or handled by another app" wording for S/PDIF / HDMI devices
 /// (issue #331 — HifiBerry Digi2 Pro is S/PDIF-only, so its selected id is
 /// `iec958:CARD=sndrpihifiberry,DEV=0`).
+///
+/// The parse is `device_filter::alsa_card_ref`. This used to read every `hw:`
+/// id as `hw:<number>`, so `hw:CARD=X,DEV=0` (what `aplay -L` prints) and
+/// `hw:X` (what `aplay -l` shows) named a card numbered "CARD=X" or "X":
+/// none. `/api/status` then called a card that was there absent, and the
+/// rate pre-check below was skipped (issue #29).
 fn extract_card_name_from_device(device_id: &str) -> Option<String> {
-    if device_id.starts_with("front:CARD=")
-        || device_id.starts_with("sysdefault:CARD=")
-        || device_id.starts_with("iec958:CARD=")
-        || device_id.starts_with("hdmi:CARD=")
-    {
-        // <prefix>:CARD=<name>,DEV=<n> -> <name>
-        let after_card = device_id.split("CARD=").nth(1)?;
-        Some(after_card.split(',').next()?.to_string())
-    } else if device_id.starts_with("hw:") || device_id.starts_with("plughw:") {
-        // hw:0,0 -> card number 0 -> look up short name
-        let prefix = if device_id.starts_with("hw:") {
-            "hw:"
-        } else {
-            "plughw:"
-        };
-        let card_num = device_id.strip_prefix(prefix)?.split(',').next()?;
-        let cards = read_proc_asound_cards();
-        cards
-            .iter()
-            .find(|c| c.number == card_num)
-            .map(|c| c.short_name.clone())
-    } else {
-        None
+    use crate::device_filter::{alsa_card_ref, CardRef};
+    match alsa_card_ref(device_id)? {
+        CardRef::Id(name) => Some(name.to_string()),
+        CardRef::Index(number) => read_proc_asound_cards()
+            .into_iter()
+            .find(|c| c.number == number)
+            .map(|c| c.short_name),
     }
 }
 
@@ -931,20 +921,10 @@ impl AlsaBackend {
                         )));
                     }
 
-                    if matches!(error, super::backend::AlsaDirectError::InvalidParams(_)) {
-                        // Hardware doesn't support this rate/format natively.
-                        // Return None to let the player fall back to CPAL/rodio
-                        // which can resample (e.g. 176.4kHz → 88.2kHz).
-                        // Brief delay: ALSA Direct opened the PCM (then failed to configure it).
-                        // The kernel needs a moment to fully release the device before CPAL can open it.
-                        log::info!(
-                            "[ALSA Backend] Hardware doesn't support {}Hz natively, releasing device for CPAL fallback",
-                            config.sample_rate
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        return None;
-                    }
-
+                    // A rate the card does not have goes to plughw like a format
+                    // does (see `allows_plughw_fallback`). It used to return None
+                    // here for CPAL to resample, and CPAL could not find a card by
+                    // its PCM id: the track went to the default device (#29).
                     if !error.allows_plughw_fallback() {
                         // Non-recoverable error (permissions, etc.)
                         log::error!("[ALSA Backend] Cannot fallback - error type: {:?}", error);
@@ -955,7 +935,7 @@ impl AlsaBackend {
                     }
 
                     log::info!(
-                        "[ALSA Backend] Format unsupported on hw, trying plughw fallback..."
+                        "[ALSA Backend] hw cannot play this as-is ({error}), trying plughw..."
                     );
                 }
             }
@@ -1243,16 +1223,9 @@ impl AudioBackend for AlsaBackend {
         // don't chase ghosts wondering why their DAC "disappeared".
         let device = if let Some(device_id) = &config.device_id {
             log::info!("[ALSA Backend] Looking for device: {}", device_id);
-            let primary = self
-                .host
-                .output_devices()
-                .map_err(|e| format!("Failed to enumerate devices: {}", e))?
-                .find(|d| {
-                    d.description()
-                        .ok()
-                        .map(|desc| desc.name() == device_id.as_str())
-                        .unwrap_or(false)
-                });
+            // By PCM id (issue #29: this compared the id with cpal's display
+            // label, which is never a PCM id, so neither lookup here matched).
+            let primary = crate::device_filter::find_output_device(&self.host, device_id)?;
 
             // Fallback: if the primary alias didn't resolve but /proc/asound
             // shows the card is present, retry with the raw hw:CARD=<name>,
@@ -1269,16 +1242,7 @@ impl AudioBackend for AlsaBackend {
                             device_id,
                             hw_id
                         );
-                        let found = self
-                            .host
-                            .output_devices()
-                            .map_err(|e| format!("Failed to enumerate devices: {}", e))?
-                            .find(|d| {
-                                d.description()
-                                    .ok()
-                                    .map(|desc| desc.name() == hw_id.as_str())
-                                    .unwrap_or(false)
-                            });
+                        let found = crate::device_filter::find_output_device(&self.host, &hw_id)?;
                         if found.is_some() {
                             log::info!("[ALSA Backend] Using fallback device: {}", hw_id);
                         }

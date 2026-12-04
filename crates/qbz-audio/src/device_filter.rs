@@ -249,6 +249,148 @@ pub(crate) fn cpal_pcm_id(device: &rodio::cpal::Device) -> Option<String> {
     device.id().ok().map(|id| id.1)
 }
 
+/// [`must_not_reach_rodio`] for a device already found, asked of its PCM id.
+///
+/// The configured string is the wrong thing to ask on Linux: the System
+/// backend lists devices by display label ("bcm2835 Headphones, ..."), and a
+/// label has no `:`, so it reads exactly like a named config PCM.
+pub fn device_must_not_reach_rodio(device: &rodio::cpal::Device) -> bool {
+    cpal_pcm_id(device).is_some_and(|id| must_not_reach_rodio(&id))
+}
+
+/// Find the output device a setting names: by PCM id first, then by the
+/// display label the System backend lists it under. `Ok(None)` when nothing
+/// matches; `Err` only when the host cannot enumerate at all.
+///
+/// Every lookup of a configured device goes through here. They used to
+/// compare the setting with `description().name()`, which cpal 0.17 makes
+/// the ALSA hint's display text rather than the PCM id — so no `hw:...` id
+/// was ever found, and each caller quietly did something else (issue #29).
+pub fn find_output_device(
+    host: &rodio::cpal::Host,
+    wanted: &str,
+) -> Result<Option<rodio::cpal::Device>, String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let devices = host
+        .output_devices()
+        .map_err(|e| format!("Failed to enumerate devices: {e}"))?;
+    Ok(pick_output_device(
+        devices.map(|device| {
+            let label = device
+                .description()
+                .ok()
+                .map(|description| description.name().to_string());
+            (cpal_pcm_id(&device), label, device)
+        }),
+        wanted,
+    ))
+}
+
+/// [`find_output_device`]'s choice, over `(pcm id, display label, item)`
+/// rows so it is testable without an audio host.
+///
+/// 1. A row whose PCM id IS the setting.
+/// 2. A row whose id is the same card PCM spelled the other way: ALSA takes
+///    `hw:Headphones` and `hw:1,0`, cpal lists `hw:CARD=Headphones,DEV=0`
+///    and `hw:CARD=1,DEV=0`.
+/// 3. A row whose label is the setting — a System-list choice — taking the
+///    best-ranked id of those, which is the one that list showed for it
+///    ([`retain_real_outputs`]).
+pub(crate) fn pick_output_device<T>(
+    rows: impl IntoIterator<Item = (Option<String>, Option<String>, T)>,
+    wanted: &str,
+) -> Option<T> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_card = canonical_card_pcm_id(wanted);
+    let wanted_label = dedup_key(wanted);
+    let mut by_card: Option<T> = None;
+    let mut by_label: Option<(u8, T)> = None;
+    for (id, label, item) in rows {
+        if let Some(id) = id.as_deref() {
+            if id == wanted {
+                return Some(item);
+            }
+            if by_card.is_none()
+                && wanted_card.is_some()
+                && canonical_card_pcm_id(id) == wanted_card
+            {
+                by_card = Some(item);
+                continue;
+            }
+        }
+        if label.as_deref().map(dedup_key).as_ref() == Some(&wanted_label) {
+            let rank = id.as_deref().map_or(u8::MAX, id_rank);
+            if by_label.as_ref().is_none_or(|(best, _)| rank < *best) {
+                by_label = Some((rank, item));
+            }
+        }
+    }
+    by_card.or(by_label.map(|(_, item)| item))
+}
+
+/// `hw:`/`plughw:` in the one spelling cpal lists: `CARD=` and `DEV=` named,
+/// `DEV=0` when it is left out. None for anything that is not a card PCM.
+fn canonical_card_pcm_id(id: &str) -> Option<String> {
+    let (prefix, rest) = id.trim().split_once(':')?;
+    if !matches!(prefix, "hw" | "plughw") {
+        return None;
+    }
+    let mut parts = rest.split(',');
+    let card = parts.next()?;
+    let card = card.strip_prefix("CARD=").unwrap_or(card);
+    let dev = parts
+        .next()
+        .map_or("0", |d| d.strip_prefix("DEV=").unwrap_or(d));
+    if card.is_empty() || dev.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}:CARD={card},DEV={dev}"))
+}
+
+/// The card an ALSA id names: by its index in `/proc/asound/cards`, or by its
+/// id (the bracketed short name there, "Headphones").
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only the Linux ALSA backend reads /proc/asound")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardRef<'a> {
+    Index(&'a str),
+    Id(&'a str),
+}
+
+/// Which card `id` names, for every spelling of a card PCM: `hw:1,0`,
+/// `hw:Headphones`, `hw:CARD=Headphones,DEV=0`, the `plughw:` twins, and
+/// alsa-lib's per-card aliases (`front:`, `sysdefault:`, `iec958:`,
+/// `hdmi:`). None for a PCM that is not a card's.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only the Linux ALSA backend reads /proc/asound")
+)]
+pub(crate) fn alsa_card_ref(id: &str) -> Option<CardRef<'_>> {
+    let (prefix, rest) = id.trim().split_once(':')?;
+    let card = match prefix {
+        "hw" | "plughw" => {
+            let first = rest.split(',').next()?;
+            first.strip_prefix("CARD=").unwrap_or(first)
+        }
+        "front" | "sysdefault" | "iec958" | "hdmi" => {
+            rest.strip_prefix("CARD=")?.split(',').next()?
+        }
+        _ => return None,
+    };
+    if card.is_empty() {
+        None
+    } else if card.bytes().all(|b| b.is_ascii_digit()) {
+        Some(CardRef::Index(card))
+    } else {
+        Some(CardRef::Id(card))
+    }
+}
+
 /// [`is_probe_safe_pcm_id`] for a live CPAL device.
 ///
 /// Off Linux there is no libasound to abort, so every device is probe-safe; a
@@ -468,5 +610,126 @@ mod tests {
         let out = run(&[("weird", "   "), ("default", "Default ALSA Output")]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "default");
+    }
+
+    // ------------------------------------------------------------------
+    // Finding a configured device among cpal's
+    // ------------------------------------------------------------------
+
+    /// What cpal's ALSA host enumerates for the Pi's headphone jack: one
+    /// display label, many PCM ids.
+    fn pi_jack() -> Vec<(Option<String>, Option<String>, &'static str)> {
+        let label = "bcm2835 Headphones, bcm2835 Headphones";
+        [
+            ("plughw:CARD=Headphones,DEV=0", "plughw"),
+            ("hw:CARD=Headphones,DEV=0", "hw"),
+            ("sysdefault:CARD=Headphones", "sysdefault"),
+            ("dmix:CARD=Headphones,DEV=0", "dmix"),
+            ("default", "default"),
+        ]
+        .into_iter()
+        .map(|(id, tag)| {
+            let label = if id == "default" {
+                "Default Audio Device"
+            } else {
+                label
+            };
+            (Some(id.to_string()), Some(label.to_string()), tag)
+        })
+        .collect()
+    }
+
+    /// cpal 0.17's `description().name()` is the ALSA hint's first line, not
+    /// the PCM id, so every lookup that compared a configured id with it
+    /// found nothing (issue #29). The id is the key.
+    #[test]
+    fn a_pcm_id_finds_its_own_device() {
+        assert_eq!(
+            pick_output_device(pi_jack(), "hw:CARD=Headphones,DEV=0"),
+            Some("hw")
+        );
+        assert_eq!(pick_output_device(pi_jack(), "default"), Some("default"));
+    }
+
+    /// `aplay -l` names a card `hw:Headphones`, and ALSA accepts it; cpal
+    /// lists only the `CARD=`/`DEV=` spelling of the same PCM.
+    #[test]
+    fn the_short_spelling_of_a_card_finds_it() {
+        assert_eq!(pick_output_device(pi_jack(), "hw:Headphones"), Some("hw"));
+        assert_eq!(pick_output_device(pi_jack(), "hw:Headphones,0"), Some("hw"));
+        assert_eq!(
+            pick_output_device(pi_jack(), "plughw:Headphones"),
+            Some("plughw")
+        );
+    }
+
+    /// The System backend lists devices by label, so a label in the settings
+    /// is a choice from that list: it opens the id the list kept for it.
+    #[test]
+    fn a_label_opens_the_id_the_picker_kept_for_it() {
+        assert_eq!(
+            pick_output_device(pi_jack(), "bcm2835 Headphones, bcm2835 Headphones"),
+            Some("sysdefault")
+        );
+    }
+
+    #[test]
+    fn an_id_beats_a_label_and_nothing_matches_nothing() {
+        let mut devices = pi_jack();
+        // A PCM whose label happens to read like another's id.
+        devices.push((
+            Some("front:CARD=X,DEV=0".to_string()),
+            Some("hw:CARD=Headphones,DEV=0".to_string()),
+            "impostor",
+        ));
+        assert_eq!(
+            pick_output_device(devices, "hw:CARD=Headphones,DEV=0"),
+            Some("hw")
+        );
+        assert_eq!(pick_output_device(pi_jack(), "hw:CARD=Gone,DEV=0"), None);
+        assert_eq!(pick_output_device(pi_jack(), ""), None);
+    }
+
+    // ------------------------------------------------------------------
+    // Which card an ALSA id names
+    // ------------------------------------------------------------------
+
+    /// Only numeric `hw:N,M` used to be understood. `hw:CARD=X,DEV=0` — the
+    /// spelling `aplay -L` prints — and `hw:X` both parsed as a card NUMBER
+    /// that no card has, so `/api/status` called the device absent and the
+    /// rate pre-check was skipped.
+    #[test]
+    fn every_spelling_of_a_card_names_it() {
+        for id in [
+            "hw:CARD=Headphones,DEV=0",
+            "plughw:CARD=Headphones,DEV=0",
+            "hw:Headphones",
+            "hw:Headphones,0",
+            "plughw:Headphones",
+            "front:CARD=Headphones,DEV=0",
+            "sysdefault:CARD=Headphones",
+            "iec958:CARD=Headphones,DEV=0",
+            "hdmi:CARD=Headphones,DEV=0",
+        ] {
+            assert_eq!(alsa_card_ref(id), Some(CardRef::Id("Headphones")), "{id}");
+        }
+        for id in ["hw:1,0", "plughw:1", "hw:CARD=1,DEV=0", "front:CARD=1"] {
+            assert_eq!(alsa_card_ref(id), Some(CardRef::Index("1")), "{id}");
+        }
+    }
+
+    #[test]
+    fn ids_that_name_no_card_name_none() {
+        for id in [
+            "default",
+            "_audioout",
+            "pipewire",
+            "",
+            "hw:",
+            "hw:CARD=",
+            "dmix:CARD=X",
+        ] {
+            assert_eq!(alsa_card_ref(id), None, "{id}");
+        }
     }
 }

@@ -207,13 +207,23 @@ pub fn is_device_busy_error(message: &str) -> bool {
 }
 
 impl AlsaDirectError {
-    /// Check if this error allows fallback to plughw
+    /// Whether plughw can fix what the raw open refused: a sample format, or
+    /// a rate or channel count the card does not have. plughw is alsa-lib's
+    /// own format and rate converter in front of the same card.
+    ///
+    /// A rate used to go to CPAL instead, "to resample". CPAL finds a device
+    /// by its PCM id now, but rodio resampling at whatever rate it picks is
+    /// no better than ALSA doing it here, and it leaves the direct path for
+    /// nothing (issue #29: every Hi-Res track on a 48 kHz card).
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "only the Linux ALSA backend asks")
     )]
     pub(crate) fn allows_plughw_fallback(&self) -> bool {
-        matches!(self, AlsaDirectError::UnsupportedFormat(_))
+        matches!(
+            self,
+            AlsaDirectError::UnsupportedFormat(_) | AlsaDirectError::InvalidParams(_)
+        )
     }
 
     /// Classify a failed open. The errno decides wherever it is one that names
@@ -655,25 +665,30 @@ impl AudioBackend for CpalDefaultBackend {
         // parameters to pick a default config, and libasound answers that on a
         // plugin chain with `abort()`. "System" cannot open one of those at
         // all, so say so rather than dying trying.
-        if let Some(device_id) = effective_device_id {
-            if crate::device_filter::must_not_reach_rodio(device_id) {
-                return Err(format!(
-                    "'{device_id}' is an ALSA plugin PCM; the System output cannot open one. \
-                     Select the ALSA backend, which opens it directly."
-                ));
-            }
-        }
+        //
+        // Asked of the device FOUND, by its PCM id. This list names devices by
+        // display label, and on Linux a label ("bcm2835 Headphones, ...") has
+        // no `:` and reads like a named PCM, so asking it of the setting
+        // refused every device picked from this backend's own list.
+        let plugin_pcm = |device_id: &str| {
+            format!(
+                "'{device_id}' is an ALSA plugin PCM; the System output cannot open one. \
+                 Select the ALSA backend, which opens it directly."
+            )
+        };
 
         let device = if let Some(device_id) = effective_device_id {
-            self.host
-                .output_devices()
-                .map_err(|e| format!("Failed to enumerate devices: {}", e))?
-                .find(|d| {
-                    d.description()
-                        .map(|desc| desc.name() == device_id.as_str())
-                        .unwrap_or(false)
-                })
-                .ok_or_else(|| format!("Device '{}' not found", device_id))?
+            let found = crate::device_filter::find_output_device(&self.host, device_id)?;
+            match found {
+                Some(device) if crate::device_filter::device_must_not_reach_rodio(&device) => {
+                    return Err(plugin_pcm(device_id));
+                }
+                Some(device) => device,
+                None if crate::device_filter::must_not_reach_rodio(device_id) => {
+                    return Err(plugin_pcm(device_id));
+                }
+                None => return Err(format!("Device '{device_id}' not found")),
+            }
         } else {
             self.host
                 .default_output_device()
@@ -681,10 +696,10 @@ impl AudioBackend for CpalDefaultBackend {
         };
 
         // PROBE (rodio reads the device's default config). Safe because
-        // `must_not_reach_rodio` turned the named config PCMs away above.
+        // `device_must_not_reach_rodio` turned the named config PCMs away above.
         #[allow(
             clippy::disallowed_methods,
-            reason = "named config PCMs are refused above (must_not_reach_rodio)"
+            reason = "named config PCMs are refused above (device_must_not_reach_rodio)"
         )]
         let builder = DeviceSinkBuilder::from_device(device)
             .map_err(|e| format!("Failed to create device sink builder: {}", e))?;
@@ -1108,7 +1123,7 @@ mod device_busy_tests {
     }
 
     /// EINVAL says only that a set was refused; which set is in the message,
-    /// and that is what sends a format to plughw and a rate to CPAL.
+    /// and that is what sends a format, or a rate, to plughw.
     #[test]
     fn einval_and_no_errno_fall_back_to_the_message() {
         let classify = |errno, message: &str| {
@@ -1136,6 +1151,35 @@ mod device_busy_tests {
             classify(None, "set format: Device or resource busy"),
             AlsaDirectError::DeviceBusy(_)
         ));
+    }
+
+    /// A raw card asked for a rate it does not have refuses it in
+    /// `ensure_exact_rate`, and the direct path used to answer that by handing
+    /// the device to CPAL "to resample" — which cannot find a card by its PCM
+    /// id, so the track went to the legacy default device. The Pi's headphone
+    /// jack stops at 48 kHz: every Hi-Res track did this (issue #29). plughw
+    /// is ALSA's own rate converter, and it is right here.
+    #[test]
+    fn a_rate_the_card_cannot_do_goes_to_plughw() {
+        let refused = AlsaDirectError::from_open_error(&OpenError::from(
+            "ALSA exclusive PCM rate mismatch: requested 96000 Hz, device selected 48000 Hz \
+             (refusing non-bit-perfect nearest)"
+                .to_string(),
+        ));
+        assert!(matches!(refused, AlsaDirectError::InvalidParams(_)));
+        assert!(refused.allows_plughw_fallback());
+    }
+
+    #[test]
+    fn what_plughw_cannot_fix_does_not_go_there() {
+        for error in [
+            AlsaDirectError::DeviceBusy(String::new()),
+            AlsaDirectError::PermissionDenied(String::new()),
+            AlsaDirectError::DeviceNotFound(String::new()),
+        ] {
+            assert!(!error.allows_plughw_fallback(), "{error:?}");
+        }
+        assert!(AlsaDirectError::UnsupportedFormat(String::new()).allows_plughw_fallback());
     }
 
     #[test]

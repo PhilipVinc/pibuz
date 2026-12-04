@@ -864,6 +864,68 @@ pub fn release_finished_track_from(
     cache.release(track_id)
 }
 
+/// The output the legacy CPAL path opens for the configured device, or why it
+/// opens none. Every legacy route goes through here — there were five copies.
+///
+/// Naming nothing (or `default`) is asking for the host default. Naming a
+/// device is asking for THAT device: if it cannot be found, or is a plugin PCM
+/// rodio cannot open, the answer is an error, never the default output. The
+/// copies used to fall back to the default, so a device the lookup missed —
+/// and it missed every `hw:` id (issue #29) — played the track on whatever
+/// the default was, an HDMI port on that Pi, while saying "playing". Same
+/// rule `may_fall_back_to_legacy` keeps for a busy device (issue #2).
+///
+/// Generic over the device so the rule is testable without an audio host.
+fn choose_legacy_device<D>(
+    configured: Option<&str>,
+    find: impl FnOnce(&str) -> Option<D>,
+    is_plugin_pcm: impl FnOnce(&D) -> bool,
+    default: impl FnOnce() -> Option<D>,
+) -> Result<D, String> {
+    let Some(name) = configured
+        .map(str::trim)
+        .filter(|_| names_a_device(configured))
+    else {
+        return default().ok_or_else(|| "No audio output device available".to_string());
+    };
+    match find(name) {
+        Some(device) if is_plugin_pcm(&device) => Err(format!(
+            "'{name}' is an ALSA plugin PCM, which only the ALSA backend opens \
+             (audio.backend alsa); not playing on another output instead"
+        )),
+        Some(device) => Ok(device),
+        None => Err(format!(
+            "Output device '{name}' not found; not playing on another output instead"
+        )),
+    }
+}
+
+/// [`choose_legacy_device`] against the real host.
+fn legacy_output_device(
+    host: &rodio::cpal::Host,
+    configured: Option<&str>,
+) -> Result<rodio::cpal::Device, String> {
+    choose_legacy_device(
+        configured,
+        |name| {
+            qbz_audio::device_filter::find_output_device(host, name)
+                .inspect_err(|e| log::warn!("Legacy output lookup: {e}"))
+                .ok()
+                .flatten()
+        },
+        qbz_audio::device_filter::device_must_not_reach_rodio,
+        || host.default_output_device(),
+    )
+}
+
+/// Whether the setting asks for a particular device, rather than for the
+/// host default (unset, blank, or `default`).
+fn names_a_device(configured_device: Option<&str>) -> bool {
+    configured_device
+        .map(str::trim)
+        .is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"))
+}
+
 /// Whether a backend that failed to open the output may hand the track to the
 /// legacy CPAL path.
 ///
@@ -878,10 +940,7 @@ pub fn release_finished_track_from(
 /// Everything else keeps the fallback it had (#591/#592): a rate the hardware
 /// cannot take natively, an unnamed default device, any non-busy failure.
 fn may_fall_back_to_legacy(configured_device: Option<&str>, backend_error: &str) -> bool {
-    let names_a_device = configured_device
-        .map(str::trim)
-        .is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"));
-    !(names_a_device && qbz_audio::is_device_busy_error(backend_error))
+    !(names_a_device(configured_device) && qbz_audio::is_device_busy_error(backend_error))
 }
 
 /// A seek that has nothing to seek IN yet — the device was released by the
@@ -1456,12 +1515,12 @@ fn create_output_stream_with_config(
 
     // Create MixerDeviceSink with custom config.
     //
-    // PROBE (rodio reads the device's default config). Safe because the
-    // legacy path that feeds this function refuses named config PCMs before
-    // resolving a device — see `must_not_reach_rodio` in `init_device`.
+    // PROBE (rodio reads the device's default config). Safe because every
+    // caller takes its device from `legacy_output_device`, which refuses named
+    // config PCMs. (Only one of them used to; the comment here said all did.)
     #[allow(
         clippy::disallowed_methods,
-        reason = "named config PCMs are refused before this (must_not_reach_rodio)"
+        reason = "named config PCMs are refused by legacy_output_device"
     )]
     match DeviceSinkBuilder::from_device(device) {
         Ok(builder) => {
@@ -2704,25 +2763,6 @@ impl Player {
             // Get the audio host
             let host = rodio::cpal::default_host();
 
-            // Helper to validate a device has supported output configs.
-            //
-            // A plugin PCM is reported valid WITHOUT being probed: libasound
-            // answers a hw-param probe of one with `abort()`, and "valid"
-            // here only decides whether to prefer the named device over the
-            // default — the open is the real test either way.
-            let is_device_valid = |d: &rodio::cpal::Device| -> bool {
-                if !qbz_audio::device_filter::is_probe_safe_device(d) {
-                    return true;
-                }
-                // PROBE. Guarded by the early return directly above.
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "probe-safe: guarded by the early return above"
-                )]
-                let configs = d.supported_output_configs();
-                configs.map(|c| c.count() > 0).unwrap_or(false)
-            };
-
             // Helper to find and initialize audio device
             // Try backend system first, fall back to legacy CPAL
             // Takes desired sample_rate and channels to maintain DAC passthrough
@@ -2792,74 +2832,30 @@ impl Player {
                     }
                 }
 
-                // Legacy CPAL path.
-                //
-                // A named ALSA config PCM cannot come down here: everything
-                // below ends in rodio, which asks cpal for the device's
-                // default config, which reads the PCM's hardware-parameter
-                // space — and libasound answers a plugin chain with abort().
-                // Fall back to the system default instead of taking the
-                // daemon down.
-                let name = match &name {
-                    Some(n) if qbz_audio::device_filter::must_not_reach_rodio(n) => {
-                        log::warn!(
-                            "'{n}' is an ALSA plugin PCM and the backend path declined it; \
-                             the legacy CPAL path cannot open one, falling back to the default device"
-                        );
-                        &None
-                    }
-                    other => other,
-                };
-
-                let device = if let Some(ref name) = name {
-                    log::info!("Looking for audio device: {}", name);
-                    let found = host.output_devices().ok().and_then(|mut devices| {
-                        devices.find(|d| cpal_device_name(d).as_deref() == Some(name.as_str()))
-                    });
-
-                    match found {
-                        Some(d) if is_device_valid(&d) => {
-                            log::info!("Found and validated device: {}", name);
-                            Some(d)
-                        }
-                        Some(_) => {
-                            log::warn!(
-                                "Device '{}' found but has no valid output configs, using default",
-                                name
-                            );
-                            host.default_output_device()
-                        }
-                        None => {
-                            log::warn!("Device '{}' not found, using default", name);
-                            host.default_output_device()
-                        }
-                    }
-                } else {
-                    log::info!("Using default audio device");
-                    host.default_output_device()
-                };
-
-                let device = match device {
-                    Some(d) => {
+                // Legacy CPAL path. `legacy_output_device` opens the device
+                // named, never another one in its place, and turns away a
+                // plugin PCM, which rodio's probe would `abort()` on.
+                let device = match legacy_output_device(&host, name.as_deref()) {
+                    Ok(d) => {
                         if let Some(name) = cpal_device_name(&d) {
                             log::info!("Using audio device: {}", name);
                             state.set_current_device(Some(name));
                         }
                         d
                     }
-                    None => {
-                        log::error!("No audio output device available");
+                    Err(e) => {
+                        log::error!("Legacy output: {e}");
                         state.set_current_device(None);
+                        state.record_stream_error(e);
                         return None;
                     }
                 };
 
                 // PROBE (rodio reads the device's default config). Safe
-                // because the named-config-PCM rejection above means `device`
-                // is either a card-backed PCM or the host default.
+                // because `legacy_output_device` refuses named config PCMs.
                 #[allow(
                     clippy::disallowed_methods,
-                    reason = "named config PCMs are refused above; this is a card or the host default"
+                    reason = "legacy_output_device refuses named config PCMs"
                 )]
                 let opened =
                     DeviceSinkBuilder::from_device(device).and_then(|b| b.open_sink_or_fallback());
@@ -2868,10 +2864,18 @@ impl Player {
                         log::info!("Audio output initialized successfully");
                         Some(StreamType::rodio(mixer_sink))
                     }
+                    // A device that was named and would not open is an error,
+                    // not a cue to play somewhere else (issue #29).
+                    Err(e) if names_a_device(name.as_deref()) => {
+                        let e = format!("Failed to create audio output on device: {e}");
+                        log::error!("{e}");
+                        state.set_current_device(None);
+                        state.record_stream_error(e);
+                        None
+                    }
                     Err(e) => {
                         log::error!(
-                            "Failed to create audio output on device: {}. Trying default...",
-                            e
+                            "Failed to create audio output on device: {e}. Trying default..."
                         );
                         match DeviceSinkBuilder::open_default_sink() {
                             Ok(mixer_sink) => {
@@ -3036,42 +3040,11 @@ impl Player {
                                 // introduced here.
                                 #[cfg(not(target_os = "macos"))]
                                 let legacy_stream = || -> Result<StreamType, String> {
-                                    // Get the audio device via CPAL
-                                    let device = if let Some(ref name) = *current_device_name {
-                                        log::info!("Looking for audio device: {}", name);
-                                        let found =
-                                            host.output_devices().ok().and_then(|mut devices| {
-                                                devices.find(|d| {
-                                                    cpal_device_name(d).as_deref()
-                                                        == Some(name.as_str())
-                                                })
-                                            });
-
-                                        match found {
-                                            Some(d) if is_device_valid(&d) => {
-                                                log::info!("Found and validated device: {}", name);
-                                                Some(d)
-                                            }
-                                            Some(_) => {
-                                                log::warn!("Device '{}' found but has no valid output configs, using default", name);
-                                                host.default_output_device()
-                                            }
-                                            None => {
-                                                log::warn!(
-                                                    "Device '{}' not found, using default",
-                                                    name
-                                                );
-                                                host.default_output_device()
-                                            }
-                                        }
-                                    } else {
-                                        log::info!("Using default audio device");
-                                        host.default_output_device()
-                                    };
-
-                                    let Some(device) = device else {
-                                        return Err("No audio output device available".to_string());
-                                    };
+                                    // The device named, or none (issue #29).
+                                    let device = legacy_output_device(
+                                        &host,
+                                        current_device_name.as_deref(),
+                                    )?;
 
                                     // Set current device name
                                     if let Some(name) = cpal_device_name(&device) {
@@ -3140,39 +3113,25 @@ impl Player {
                                         }
                                     }
                                 } else {
-                                    // Failed to lock settings, use legacy path with CPAL device search
-                                    let device = if let Some(ref name) = *current_device_name {
-                                        log::info!("Looking for audio device: {}", name);
-                                        host.output_devices()
-                                            .ok()
-                                            .and_then(|mut devices| {
-                                                devices.find(|d| {
-                                                    cpal_device_name(d).as_deref()
-                                                        == Some(name.as_str())
-                                                })
-                                            })
-                                            .or_else(|| {
-                                                log::warn!(
-                                                    "Device '{}' not found, using default",
-                                                    name
-                                                );
-                                                host.default_output_device()
-                                            })
-                                    } else {
-                                        host.default_output_device()
-                                    };
-
-                                    let Some(device) = device else {
-                                        thread_state.set_current_device(None);
-                                        fail_play(
-                                            &thread_state,
-                                            current_audio_data,
-                                            current_audio_file,
-                                            current_streaming_source,
-                                            (track_id, start_position_secs, duration_secs),
-                                            "No audio output device available".to_string(),
-                                        );
-                                        return;
+                                    // Failed to lock settings: the legacy path, which
+                                    // opens the device named or none (issue #29).
+                                    let device = match legacy_output_device(
+                                        &host,
+                                        current_device_name.as_deref(),
+                                    ) {
+                                        Ok(device) => device,
+                                        Err(e) => {
+                                            thread_state.set_current_device(None);
+                                            fail_play(
+                                                &thread_state,
+                                                current_audio_data,
+                                                current_audio_file,
+                                                current_streaming_source,
+                                                (track_id, start_position_secs, duration_secs),
+                                                e,
+                                            );
+                                            return;
+                                        }
                                     };
 
                                     if let Some(name) = cpal_device_name(&device) {
@@ -3530,26 +3489,11 @@ impl Player {
                                 // introduced here.
                                 #[cfg(not(target_os = "macos"))]
                                 let legacy_stream = || -> Result<StreamType, String> {
-                                    let device = if let Some(ref name) = *current_device_name {
-                                        host.output_devices()
-                                            .ok()
-                                            .and_then(|mut devices| {
-                                                devices.find(|d| {
-                                                    cpal_device_name(d).as_deref()
-                                                        == Some(name.as_str())
-                                                })
-                                            })
-                                            .or_else(|| host.default_output_device())
-                                    } else {
-                                        host.default_output_device()
-                                    };
-
-                                    let Some(device) = device else {
-                                        return Err(
-                                            "No audio output device available for streaming"
-                                                .to_string(),
-                                        );
-                                    };
+                                    // The device named, or none (issue #29).
+                                    let device = legacy_output_device(
+                                        &host,
+                                        current_device_name.as_deref(),
+                                    )?;
 
                                     if let Some(name) = cpal_device_name(&device) {
                                         thread_state.set_current_device(Some(name));
@@ -3615,24 +3559,31 @@ impl Player {
                                         }
                                     }
                                 } else {
-                                    let device = host.default_output_device();
-                                    let Some(device) = device else {
-                                        log::error!(
-                                            "No audio output device available for streaming"
-                                        );
-                                        // Same cleanup as the failure arms below: the
-                                        // streaming source was already stored at
-                                        // command-accept, and a Resume that finds it
-                                        // would replay a track that never started.
-                                        fail_play(
-                                            &thread_state,
-                                            current_audio_data,
-                                            current_audio_file,
-                                            current_streaming_source,
-                                            (track_id, start_position_secs, duration_secs),
-                                            "No audio output device available for streaming",
-                                        );
-                                        return;
+                                    // Failed to lock settings: the legacy path, which
+                                    // opens the device named or none. This arm used
+                                    // to open the default whatever was named (#29).
+                                    let device = match legacy_output_device(
+                                        &host,
+                                        current_device_name.as_deref(),
+                                    ) {
+                                        Ok(device) => device,
+                                        Err(e) => {
+                                            log::error!("Streaming output: {e}");
+                                            // Same cleanup as the failure arms below:
+                                            // the streaming source was already stored
+                                            // at command-accept, and a Resume that
+                                            // finds it would replay a track that never
+                                            // started.
+                                            fail_play(
+                                                &thread_state,
+                                                current_audio_data,
+                                                current_audio_file,
+                                                current_streaming_source,
+                                                (track_id, start_position_secs, duration_secs),
+                                                e,
+                                            );
+                                            return;
+                                        }
                                     };
                                     create_output_stream_with_config(
                                         device,
@@ -8800,7 +8751,9 @@ mod gapless_rate_tests {
 
 #[cfg(test)]
 mod play_failure_tests {
-    use super::{apply_engine_volume, fail_play, may_fall_back_to_legacy, SharedState};
+    use super::{
+        apply_engine_volume, choose_legacy_device, fail_play, may_fall_back_to_legacy, SharedState,
+    };
     use crate::player::playback_engine::PlaybackEngine;
     use qbz_cache::TrackBytes;
     use std::sync::atomic::Ordering;
@@ -8829,6 +8782,63 @@ mod play_failure_tests {
             Some("output"),
             "ALSA Direct failed: Permission denied: open. Device may be in use or inaccessible."
         ));
+    }
+
+    /// The legacy path used to put the track on the host's default output
+    /// whenever it could not find the one named — and it could find none by
+    /// PCM id (issue #29). On the Pi in that issue the default is card 0, the
+    /// HDMI port: "playing", to nothing. Same rule as the busy case above.
+    #[test]
+    fn a_named_device_that_is_not_there_is_not_swapped_for_the_default() {
+        let chosen: Result<u8, String> = choose_legacy_device(
+            Some("hw:CARD=Headphones,DEV=0"),
+            |_| None,
+            |_| false,
+            || panic!("must not substitute the default output"),
+        );
+        let error = chosen.unwrap_err();
+        assert!(error.contains("hw:CARD=Headphones,DEV=0"), "{error}");
+    }
+
+    #[test]
+    fn a_named_device_that_is_there_is_the_one_opened() {
+        assert_eq!(
+            choose_legacy_device(
+                Some("hw:CARD=Headphones,DEV=0"),
+                |_| Some(1),
+                |_| false,
+                || Some(0)
+            ),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn naming_nothing_opens_the_default() {
+        for name in [None, Some(""), Some("  "), Some("default"), Some("Default")] {
+            assert_eq!(
+                choose_legacy_device(name, |_| panic!("nothing was named"), |_| false, || Some(7)),
+                Ok(7),
+                "{name:?}"
+            );
+        }
+        assert!(choose_legacy_device::<u8>(None, |_| None, |_| false, || None).is_err());
+    }
+
+    /// Every legacy route ends in rodio, whose probe of a plugin chain is a
+    /// libasound `abort()`. Only one of the five routes used to refuse a
+    /// named config PCM; this is the one function they all go through now.
+    /// It asks of the device FOUND, not of the configured string: on Linux a
+    /// System-list label ("bcm2835 Headphones, ...") reads like a named PCM.
+    #[test]
+    fn a_plugin_pcm_never_reaches_rodio_and_is_not_swapped_either() {
+        let chosen: Result<u8, String> = choose_legacy_device(
+            Some("_audioout"),
+            |_| Some(5),
+            |_| true,
+            || panic!("must not substitute the default output"),
+        );
+        assert!(chosen.unwrap_err().contains("_audioout"));
     }
 
     /// A failed play leaves the player paused on the track it failed to play,
