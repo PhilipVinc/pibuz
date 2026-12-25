@@ -399,6 +399,49 @@ async fn a_slider_drag_is_acknowledged_at_a_pace_and_ends_on_its_last_level() {
     harness.assert_invariants();
 }
 
+/// Quick taps: each SetState used to be answered with its own STATE_UPDATED,
+/// and with the report loop's ticks queued behind a loading track, 7 and 8 of
+/// them left in the same millisecond on a Pi Zero 2 W — until the cloud
+/// answered "Message gap too large" and dropped the connection. They go out at
+/// a pace now, and the last one sent is the state the taps ended on.
+#[tokio::test]
+async fn a_burst_of_state_reports_goes_out_at_a_pace_and_ends_on_the_latest() {
+    let harness = ControllerHarness::new().await;
+    harness.become_active_renderer().await;
+    harness.controller().push_queue_and_play(&TRACKS, 0).await;
+    let state_reports = |harness: &ControllerHarness| -> Vec<serde_json::Value> {
+        harness
+            .timeline()
+            .iter()
+            .flat_map(|step| step.reports.iter())
+            .filter(|(message_type, _)| message_type == "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED")
+            .map(|(_, payload)| payload.clone())
+            .collect()
+    };
+    let before = state_reports(&harness).len();
+    harness.pace_state_reports(std::time::Duration::from_millis(40));
+
+    for _ in 0..4 {
+        harness.controller().tap_pause().await;
+        harness.controller().tap_play().await;
+    }
+    harness.wait(std::time::Duration::from_millis(120)).await;
+
+    let sent = state_reports(&harness).split_off(before);
+    assert!(
+        sent.len() < 5,
+        "eight taps went out as {} state reports",
+        sent.len()
+    );
+    assert_eq!(
+        sent.last()
+            .and_then(|payload| payload.get("playing_state"))
+            .and_then(|v| v.as_i64()),
+        Some(2),
+        "the last report must say playing, where the taps ended: {sent:?}"
+    );
+}
+
 /// A spinner must be retractable. The renderer reports BUFFERING while a stream
 /// fills; if the load then FAILS, the falling edge still has to go out or the
 /// controller spins forever on a load that already gave up.

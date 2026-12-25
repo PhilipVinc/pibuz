@@ -1609,6 +1609,8 @@ impl ControllerHarness {
         // microseconds, and a paced ack would land after the step that caused
         // it. `pace_volume_acks` turns pacing back on for the cases about it.
         app.set_volume_ack_interval(Duration::ZERO);
+        // State reports likewise: the cases read each one as it is sent.
+        app.set_state_report_interval(Duration::ZERO);
         // The in-memory transport broadcasts on connect and fails when nobody is
         // listening, so subscribe BEFORE connecting and keep the receiver for the
         // life of the harness. Nothing reads it: the harness drives the app by
@@ -1795,6 +1797,11 @@ impl ControllerHarness {
     /// does, instead of the harness default of every one at once.
     pub(crate) fn pace_volume_acks(&self, interval: Duration) {
         self.inner.app.set_volume_ack_interval(interval);
+    }
+
+    /// Send state reports at most once per `interval`, as the daemon does.
+    pub(crate) fn pace_state_reports(&self, interval: Duration) {
+        self.inner.app.set_state_report_interval(interval);
     }
 
     /// Let real time pass, then fold whatever the renderer sent meanwhile — a

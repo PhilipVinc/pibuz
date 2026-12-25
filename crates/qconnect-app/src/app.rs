@@ -52,6 +52,27 @@ where
     /// Paces the acknowledgements of a controller's volume commands; see
     /// [`VolumeAckThrottle`].
     volume_ack: Arc<StdMutex<VolumeAckThrottle>>,
+    /// Paces `RNDR_SRVR_STATE_UPDATED`; see [`STATE_REPORT_INTERVAL`].
+    state_report: Arc<StdMutex<StateReportPace>>,
+}
+
+/// How often a state report goes out.
+///
+/// While a track loads (about a second on a small board) the report loop's
+/// ticks and the answers to the controller's SetStates queue up behind it and
+/// then all leave in the same millisecond: 7 and 8 `STATE_UPDATED` at once,
+/// measured on a Pi Zero 2 W during quick skips. The cloud took the first,
+/// passed over the next nine and answered the tenth with
+/// `Server error 1003: Message gap too large` — the same drop the volume
+/// drag drew. So the first report goes at once and the rest at most once per
+/// interval, always the latest one, the last included.
+const STATE_REPORT_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+struct StateReportPace {
+    throttle: VolumeAckThrottle,
+    /// The newest report held back; the trailing flush sends it.
+    pending: Option<RendererReport>,
 }
 
 /// How often a slider drag is acknowledged.
@@ -123,6 +144,7 @@ where
             state: Arc::clone(&self.state),
             sync: Arc::clone(&self.sync),
             volume_ack: Arc::clone(&self.volume_ack),
+            state_report: Arc::clone(&self.state_report),
         }
     }
 }
@@ -149,6 +171,19 @@ where
             state: Arc::new(Mutex::new(QconnectRuntimeState::default())),
             sync,
             volume_ack: Arc::new(StdMutex::new(VolumeAckThrottle::new(VOLUME_ACK_INTERVAL))),
+            state_report: Arc::new(StdMutex::new(StateReportPace {
+                throttle: VolumeAckThrottle::new(STATE_REPORT_INTERVAL),
+                pending: None,
+            })),
+        }
+    }
+
+    /// Pace state reports at `interval` instead of [`STATE_REPORT_INTERVAL`];
+    /// zero sends every one at once. For the controller harness.
+    #[cfg(test)]
+    pub(crate) fn set_state_report_interval(&self, interval: Duration) {
+        if let Ok(mut pace) = self.state_report.lock() {
+            pace.throttle.interval = interval;
         }
     }
 
@@ -993,6 +1028,61 @@ where
     /// commands, so after a gapless advance it still names the track the cloud
     /// last ordered. The report loop names the AUDIBLE track.
     async fn send_renderer_report(&self, report: RendererReport) -> Result<(), QconnectAppError> {
+        if report.message_type() != "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED" {
+            return self.send_renderer_report_now(report).await;
+        }
+        // Paced: see `STATE_REPORT_INTERVAL`. A report held back replaces the
+        // one held before it, so the flush always carries the latest state.
+        let (send_now, flush_after) = match self.state_report.lock() {
+            Ok(mut pace) => match pace.throttle.on_command(Instant::now()) {
+                VolumeAck::Now => {
+                    pace.pending = None;
+                    (Some(report), None)
+                }
+                VolumeAck::After(delay) => {
+                    pace.pending = Some(report);
+                    (None, Some(delay))
+                }
+                VolumeAck::AlreadyScheduled => {
+                    pace.pending = Some(report);
+                    (None, None)
+                }
+            },
+            Err(_) => (Some(report), None),
+        };
+        if let Some(delay) = flush_after {
+            self.spawn_state_report_flush(delay);
+        }
+        match send_now {
+            Some(report) => self.send_renderer_report_now(report).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The trailing report of a burst: the newest one held back.
+    fn spawn_state_report_flush(&self, delay: Duration) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let pending = match app.state_report.lock() {
+                Ok(mut pace) => {
+                    pace.throttle.on_flush(Instant::now());
+                    pace.pending.take()
+                }
+                Err(_) => None,
+            };
+            if let Some(report) = pending {
+                if let Err(err) = app.send_renderer_report_now(report).await {
+                    log::warn!("[QConnect] Failed to send the held-back state report: {err}");
+                }
+            }
+        });
+    }
+
+    async fn send_renderer_report_now(
+        &self,
+        report: RendererReport,
+    ) -> Result<(), QconnectAppError> {
         // What this report names, for the next state-only answer: an item, or
         // — stated as `NO_QUEUE_ITEM` — none, which forgets the last one named.
         // A report that leaves the item out changes nothing.
