@@ -586,21 +586,38 @@ async fn run_native_transport_loop(
                 maybe_envelope = outbound_rx.recv() => {
                     match maybe_envelope {
                         Some(envelope) => {
-                            if let Err(err) = send_outbound_payload(
-                                &mut ws,
-                                &mut msg_id,
-                                config.qcloud_proto,
-                                &envelope,
-                            ).await {
+                            // Whatever queued up behind this envelope (while the
+                            // socket was down or a write stalled) goes out as one
+                            // batch, minus the state reports a later one replaces.
+                            let mut batch = vec![envelope];
+                            while let Ok(next) = outbound_rx.try_recv() {
+                                batch.push(next);
+                            }
+                            let batch = drop_superseded_state_reports(batch, |envelope| {
+                                envelope.message_type == STATE_REPORT_MESSAGE_TYPE
+                            });
+                            let mut send_error = None;
+                            for envelope in batch {
+                                if let Err(err) = send_outbound_payload(
+                                    &mut ws,
+                                    &mut msg_id,
+                                    config.qcloud_proto,
+                                    &envelope,
+                                ).await {
+                                    send_error = Some(err);
+                                    break;
+                                }
+                                emit(
+                                    &events_tx,
+                                    TransportEvent::OutboundSent {
+                                        message_type: envelope.message_type,
+                                        action_uuid: envelope.action_uuid,
+                                    },
+                                );
+                            }
+                            if let Some(err) = send_error {
                                 break format!("send_error:{err}");
                             }
-                            emit(
-                                &events_tx,
-                                TransportEvent::OutboundSent {
-                                    message_type: envelope.message_type,
-                                    action_uuid: envelope.action_uuid,
-                                },
-                            );
                         }
                         None => break "outbound_channel_closed".to_string(),
                     }
@@ -1060,6 +1077,25 @@ fn emit(events_tx: &broadcast::Sender<TransportEvent>, event: TransportEvent) {
     let _ = events_tx.send(event);
 }
 
+const STATE_REPORT_MESSAGE_TYPE: &str = "MESSAGE_TYPE_RNDR_SRVR_STATE_UPDATED";
+
+/// A renderer state report replaces the one before it, so of the reports in a
+/// queued batch only the newest is worth sending. The Qobuz backend drops the
+/// connection ("Message gap too large", error 1003) when about ten messages
+/// arrive at once, and a backlog of reports replayed after a reconnect did
+/// exactly that on every attempt. Everything else keeps its place and order.
+fn drop_superseded_state_reports<T>(batch: Vec<T>, is_state_report: impl Fn(&T) -> bool) -> Vec<T> {
+    let Some(newest) = batch.iter().rposition(&is_state_report) else {
+        return batch;
+    };
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(index, item)| *index == newest || !is_state_report(item))
+        .map(|(_, item)| item)
+        .collect()
+}
+
 fn next_msg_id(msg_id: &mut u32) -> u32 {
     *msg_id = msg_id.saturating_add(1);
     *msg_id
@@ -1145,6 +1181,25 @@ mod tests {
     /// `require_jwt` must default to `false` so the InMemory / test
     /// transport path keeps working without a JWT. Only the real Qobuz endpoint
     /// (set in `resolve_transport_config`) flips it on.
+    #[test]
+    fn a_backlog_keeps_only_its_newest_state_report() {
+        let batch = vec![
+            "report-1",
+            "join",
+            "report-2",
+            "ask-queue",
+            "report-3",
+            "ask-renderer",
+        ];
+        let sent = drop_superseded_state_reports(batch, |item| item.starts_with("report"));
+        assert_eq!(sent, vec!["join", "ask-queue", "report-3", "ask-renderer"]);
+
+        let untouched = drop_superseded_state_reports(vec!["join", "ask-queue"], |item| {
+            item.starts_with("report")
+        });
+        assert_eq!(untouched, vec!["join", "ask-queue"]);
+    }
+
     #[test]
     fn config_require_jwt_defaults_false_for_test_path() {
         let cfg = WsTransportConfig::default();
